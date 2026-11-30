@@ -397,14 +397,10 @@ fn build_entry(root: &Path, dir: &[String], members: &[&Vec<String>]) -> Result<
         }
         _ => bail!("frontmatter has no non-empty string `description`"),
     }
-    // Optional fields carry format limits too; a host that validates the
-    // frontmatter would refuse the skill, so serving it only moves the
-    // failure to the client.
-    if let Some(c) = frontmatter.get("compatibility").and_then(Value::as_str) {
-        if c.is_empty() || c.chars().count() > MAX_COMPATIBILITY_CHARS {
-            bail!("`compatibility` must be 1-{MAX_COMPATIBILITY_CHARS} characters");
-        }
-    }
+    // Optional fields carry format limits and types too; a host that
+    // validates the frontmatter would refuse the skill, so serving it only
+    // moves the failure to the client.
+    validate_optional_fields(&frontmatter)?;
 
     let mut skill_md_path = dir.to_vec();
     skill_md_path.push(SKILL_MD.to_string());
@@ -466,6 +462,35 @@ fn validate_name(name: &str) -> Result<()> {
         && !name.contains("--");
     if !ok {
         bail!("skill name `{name}` breaks the Agent Skills naming rules");
+    }
+    Ok(())
+}
+
+/// Types and bounds the Agent Skills format puts on the optional fields.
+/// Frontmatter is served verbatim, so a value a validating host would reject
+/// has to cost the skill here rather than at the client. Unknown keys pass
+/// through: products add their own, and hosts ignore them.
+fn validate_optional_fields(frontmatter: &JsonObject) -> Result<()> {
+    if let Some(value) = frontmatter.get("compatibility") {
+        let ok = value
+            .as_str()
+            .is_some_and(|c| !c.is_empty() && c.chars().count() <= MAX_COMPATIBILITY_CHARS);
+        if !ok {
+            bail!("`compatibility` must be a string of 1-{MAX_COMPATIBILITY_CHARS} characters");
+        }
+    }
+    for key in ["license", "allowed-tools"] {
+        if frontmatter.get(key).is_some_and(|value| !value.is_string()) {
+            bail!("`{key}` must be a string");
+        }
+    }
+    if let Some(value) = frontmatter.get("metadata") {
+        let ok = value
+            .as_object()
+            .is_some_and(|map| map.values().all(Value::is_string));
+        if !ok {
+            bail!("`metadata` must be a map of string keys to string values");
+        }
     }
     Ok(())
 }
@@ -613,11 +638,11 @@ mod tests {
         assert_eq!(uris, vec!["skill://good/SKILL.md"]);
     }
 
-    /// Codex review on #330 (round 3): frontmatter is served verbatim, so a
-    /// value over the format's limit must cost the skill rather than reach a
-    /// host that validates it. The limit itself is accepted.
+    /// Codex review on #330 (rounds 3 and 4): frontmatter is served
+    /// verbatim, so a value the format rejects must cost the skill rather
+    /// than reach a host that validates it. Limits themselves are accepted.
     #[test]
-    fn frontmatter_over_the_format_limits_is_skipped() {
+    fn frontmatter_outside_the_format_is_skipped() {
         let tmp = TempDir::new().unwrap();
         let long = "x".repeat(MAX_DESCRIPTION_CHARS + 1);
         write(
@@ -629,7 +654,8 @@ mod tests {
         write(
             tmp.path(),
             "at-limit/SKILL.md",
-            format!("---\nname: at-limit\ndescription: {fits}\n---\n").as_bytes(),
+            format!("---\nname: at-limit\ndescription: {fits}\ncompatibility: fit\n---\n")
+                .as_bytes(),
         );
         let compatibility = "z".repeat(MAX_COMPATIBILITY_CHARS + 1);
         write(
@@ -638,9 +664,32 @@ mod tests {
             format!("---\nname: bad-compat\ndescription: d\ncompatibility: {compatibility}\n---\n")
                 .as_bytes(),
         );
+        // Present but not a string: `as_str()` alone would let these through.
+        write(
+            tmp.path(),
+            "null-compat/SKILL.md",
+            b"---\nname: null-compat\ndescription: d\ncompatibility: null\n---\n",
+        );
+        write(
+            tmp.path(),
+            "number-compat/SKILL.md",
+            b"---\nname: number-compat\ndescription: d\ncompatibility: 3\n---\n",
+        );
+        write(
+            tmp.path(),
+            "bad-metadata/SKILL.md",
+            b"---\nname: bad-metadata\ndescription: d\nmetadata:\n  version: 1.0\n---\n",
+        );
         let catalog = SkillCatalog::load(tmp.path()).unwrap();
-        assert!(catalog.get("skill://too-long/SKILL.md").is_err());
-        assert!(catalog.get("skill://bad-compat/SKILL.md").is_err());
+        for skipped in [
+            "skill://too-long/SKILL.md",
+            "skill://bad-compat/SKILL.md",
+            "skill://null-compat/SKILL.md",
+            "skill://number-compat/SKILL.md",
+            "skill://bad-metadata/SKILL.md",
+        ] {
+            assert!(catalog.get(skipped).is_err(), "{skipped} should be skipped");
+        }
         assert!(catalog.get("skill://at-limit/SKILL.md").is_ok());
     }
 
