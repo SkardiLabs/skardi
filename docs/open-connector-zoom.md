@@ -165,54 +165,26 @@ strings of the same summary response.
 ## How the contract shape is produced: `derive:`
 
 Zoom's wire rows carry neither a `provider` label nor one row per next
-step, so this pack introduces a declarative `derive:` block in the pack
-format, applied after a page's rows are extracted and before the ordinary
-converter reads them, in the scan shared by the engine and its other
-consumers:
+step. The pack declares both in the loader's `derive:` block, whose steps,
+their order, the per-page bound and the load-time refusals are described
+once, for every pack, in
+[Row derivation: `derive:`](open-connector.md#row-derivation-derive). The
+Zoom tables use four of its steps:
 
-- `constants` — keys written on every row (`provider: zoom`, or an explicit
-  `null` for a contract column the tool has no field for); a derived key
-  always wins over a wire key of the same name.
-- `explode` — one row per element of the first non-empty array among the
-  listed paths; the element lands under `into`, its position under `index`.
-  Every listed path is checked: one present as anything but an array fails
-  the scan, even when another path supplied the elements. Elements are not
-  inspected: a null one is still a row, at its own position, and the
-  column that reads it decides whether NULL is acceptable.
-  Explode consumes its paths: a derived row carries the element and the
-  row's other keys (`summary.meetingUuid` beside `summary.nextSteps`), but
-  none of the listed arrays, so an array of `n` elements is never copied
-  onto each of its own `n` rows. A column or a `format` placeholder that
-  reads a listed path is refused when the pack loads.
-- `format` — a key rendered from a template over the row
-  (`"{summary.meetingUuid}#{position}"`); a missing part makes the whole
-  value NULL, so a non-null identity fails loudly. A template cannot read
-  another template's key: templates render in key order, so the result
-  would depend on how the two keys sort, and the pack is refused when it
-  loads.
-- `skip_when_null` — drop the row when the named path is missing or null.
-  A parent along the path that is present but not an object fails the scan
-  with its kind.
+- `constants` — `provider: zoom` on every table, `kind` and `producer` on
+  `meeting_notes`, and an explicit `null` for each contract column Zoom
+  has no field for.
+- `format` — `series_id` from `meetingId` on `meetings`, and `item_id` as
+  `"{summary.meetingUuid}#{position}"` on `meeting_action_items`.
+- `skip_when_null: summary` — on both summary tables, so an unavailable
+  summary is zero rows rather than a row of NULLs.
+- `explode` — on `meeting_action_items`, over
+  `summary.editedSummary.nextSteps` then `summary.nextSteps`, into `text`
+  with the position in `position`. A derived row carries neither list, so
+  the columns read the meeting UUID and the step, never the arrays.
 
-A derived key replaces the wire value of the same name, so a key written
-with a value that is never an object (a non-object constant, a `format`
-key, the explode `index`) can only be read whole: a column or a `format`
-placeholder that reads below it, such as `summary.meetingUuid` beside
-`constants: { summary: null }`, is refused when the pack loads. The explode
-`into` key is exempt, because an element may be an object whose fields the
-columns read.
-
-A `filters:` mapping on a column the derivation writes is also refused
-when the pack loads, and so is one on a column holding the parent of an
-exploded path: the gateway evaluates a pushed-down predicate against wire
-rows, which do not carry derived values. A filter on any other column
-stays legal, because every derived row inherits that value unchanged.
-
-A consumer cannot skip the derivation or paginate on its output:
-`ActionScan::rows` returns the derived rows, and `ActionScan::advance`
-reads the raw page from the response itself. An explode that yields
-nothing from a non-empty page therefore cannot end a listing early. Every
-pre-existing pack declares no `derive:` and loads exactly as before.
+No Zoom table declares `unpivot`, and no Zoom column has a `filters:`
+mapping.
 
 ## Authorization and limits
 

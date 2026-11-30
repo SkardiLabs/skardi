@@ -37,15 +37,17 @@
 //! - **Derived rows, declared, not computed.** The contract needs what no
 //!   wire key gives — `provider: zoom` and `kind: summary` on every row,
 //!   one row per `nextSteps[]` string, an item id formatted from the note
-//!   id and the position, zero rows for an unavailable summary. This pack
-//!   adds the loader's `derive:` block (`skardi_source_pack::derive`) for
-//!   exactly those four — `constants`, `explode`, `format`,
-//!   `skip_when_null` — applied after a page is extracted and before the
-//!   ordinary converter reads it, in the shared scan so the engine and the
-//!   cloud's consumers see the same rows. Derived keys overwrite wire keys
-//!   of the same name (the pack's label is the pack's), and pagination
-//!   advances on the RAW page, so an explode that yields nothing cannot
-//!   read as an empty page.
+//!   id and the position, zero rows for an unavailable summary. The pack
+//!   declares those four with four steps of the loader's `derive:` block
+//!   (`skardi_source_pack::derive`) — `constants`, `explode`, `format`,
+//!   `skip_when_null`; it declares no `unpivot` — applied after a page is
+//!   extracted and before the ordinary converter reads it, in the shared
+//!   scan so the engine and the cloud's consumers see the same rows. The
+//!   block's rules live with the engine (docs/open-connector.md, "Row
+//!   derivation"); the ones this pack leans on are that derived keys
+//!   overwrite wire keys of the same name (the pack's label is the pack's)
+//!   and that pagination advances on the RAW page, so an explode that
+//!   yields nothing cannot read as an empty page.
 //! - **`meetings` is a cursor listing** (`nextPageToken` in, top-level
 //!   `$.nextPageToken` out, `pageSize` 30 — Zoom's own default). The
 //!   executor always sends the key and spells the end as `null`; the

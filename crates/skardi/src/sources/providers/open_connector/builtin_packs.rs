@@ -1,13 +1,13 @@
 //! The built-in source packs this Skardi build ships, and their tests.
 //!
 //! `skardi-source-pack` owns `SourcePackRegistry`; this owns what goes in it.
-//! The split is content versus machinery: thirteen provider assets are this
+//! The split is content versus machinery: fourteen provider assets are this
 //! binary's choices, and a library that hardcoded them would be making its
 //! consumers' choices too — cloud registers a different set against the same
 //! type.
 //!
 //! The tests came here with the content rather than staying with the type they
-//! call. Every one of them asserts something about the thirteen assets — that
+//! call. Every one of them asserts something about the fourteen assets — that
 //! github's pack is registered, that iteration is in name order, that the
 //! reconciled set matches what the cloud pin carried — which is a fact about
 //! this build, not about a registry.
@@ -20,7 +20,7 @@ use super::packs;
 /// The built-in source packs this Skardi build ships.
 ///
 /// The list lives here rather than in `skardi-source-pack` because it is
-/// CONTENT, not machinery: thirteen provider assets are this binary's choices,
+/// CONTENT, not machinery: fourteen provider assets are this binary's choices,
 /// and a library that hardcoded them would be making its consumers' choices
 /// too. The pack owns `SourcePackRegistry`; callers supply what goes in it,
 /// which is what lets cloud register a different set against the same type.
@@ -56,6 +56,7 @@ pub fn builtin_pack_registry() -> Result<SourcePackRegistry, OpenConnectorError>
         packs::one_drive::pack()?,
         packs::google_drive::pack()?,
         packs::whatsapp::pack()?,
+        packs::feishu_meetings::pack()?,
         packs::zoom::pack()?,
     ])
 }
@@ -114,14 +115,22 @@ mod tests {
         // gate covers only the declared keys; the executor's normalizer
         // emits exactly those, which the live pass confirms column by column.
         //
-        // `zoom.meeting_notes` and `zoom.meeting_action_items` are the fourth
-        // and fifth, over the same point read: `get_meeting_summary` takes
+        // `feishu_meetings.meetings` and `feishu_meetings.meeting_notes` are
+        // the fourth and fifth, over one point read: `get_vc_meeting` takes
+        // one `meetingId` and answers that meeting, `{meeting}` (the
+        // `meetings` row) or, with `includeArtifacts`, `{meeting,
+        // relatedArtifacts}` (the pack's `derive.unpivot` turns the two
+        // document tokens into one note row each) — still object-shaped
+        // tables, since the shape names how the RESPONSE is read, and the
+        // derivation runs after.
+        //
+        // `zoom.meeting_notes` and `zoom.meeting_action_items` are the sixth
+        // and seventh, over the same point read: `get_meeting_summary` takes
         // one `meetingUuid` and answers the one summary Zoom keeps for that
         // meeting instance. The response object is the row for the note;
         // for the items the pack's `derive.explode` turns that one object
         // into a row per `nextSteps[]` string — still an object-shaped
-        // table, since the shape names how the RESPONSE is read, and the
-        // derivation runs after.
+        // table, for the same reason.
         //
         // `lark.document_content` mirrors `feishu.document_content` exactly:
         // Lark is Feishu's international edition, and `packs/lark.yaml` is
@@ -129,6 +138,8 @@ mod tests {
         // the warning at the top of that file about what remains unverified).
         const OBJECT_ROW_TABLES: &[&str] = &[
             "feishu.document_content",
+            "feishu_meetings.meeting_notes",
+            "feishu_meetings.meetings",
             "lark.document_content",
             "notion.page_markdown",
             "whatsapp.business_profile",
@@ -229,6 +240,7 @@ mod tests {
                 "discord",
                 "dropbox",
                 "feishu",
+                "feishu_meetings",
                 "github",
                 "gmail",
                 "google_drive",
