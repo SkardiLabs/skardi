@@ -244,8 +244,9 @@ skardi-server --mcp-skills-dir skardi-skills/skills
 The `/mcp` tests run against a small fixture committed under
 `crates/server/tests/fixtures/skills`, so `cargo test` needs no checkout and
 no network. To check the real skills — the ones a deployment would serve —
-point the suite at a clone; the test is ignored by default and does the same
-`list`/`get` agreement check:
+point the suite at a clone; the test is ignored by default, does the same
+`list`/`get` agreement check, and skips with a note when the variable is
+unset (CI runs every ignored test):
 
 ```bash
 SKARDI_SKILLS_DIR=skardi-skills/skills \

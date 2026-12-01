@@ -832,8 +832,15 @@ async fn skills_extension_serves_the_fixture_skills() {
 #[tokio::test]
 #[ignore = "needs SKARDI_SKILLS_DIR pointing at a skardi-skills checkout"]
 async fn skills_extension_loads_a_real_skardi_skills_checkout() {
-    let dir = std::env::var("SKARDI_SKILLS_DIR")
-        .expect("set SKARDI_SKILLS_DIR to a skardi-skills checkout (…/skills)");
+    let Some(dir) = std::env::var("SKARDI_SKILLS_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+    else {
+        // CI's coverage job runs `-- --ignored` across the board: absent
+        // gating env means SKIP, loudly on stderr — never a panic.
+        eprintln!("skipping: set SKARDI_SKILLS_DIR to a skardi-skills checkout to run");
+        return;
+    };
     let (state, _tmp) = make_app_state(AuthLayer::None, None).await;
     let state = state
         .with_mcp_skills(Some(PathBuf::from(dir)))
