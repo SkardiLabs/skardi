@@ -14,14 +14,17 @@
 //! `#[non_exhaustive]`, so tests drive the `do_*` methods directly.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use rmcp::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    CustomRequest, CustomResult, ErrorCode, ErrorData, Implementation, JsonObject,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestMethod,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities,
     ServerInfo, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
@@ -30,6 +33,7 @@ use skardi_mcp_core::{encode_component, projection};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use super::skills::{self, SkillCatalog};
 use crate::session_header::{SESSION_ID_HEADER, validate_session_id};
 
 /// Same wording as the stdio bridge (`crates/cli/src/mcp/bridge.rs`) — the
@@ -62,11 +66,90 @@ pub(crate) struct McpHandler {
     /// validation, audit recording). Arc-cheap to clone; the service factory
     /// clones it per request.
     rest: Router,
+    /// Skills served over the `io.modelcontextprotocol/skills` extension.
+    /// `None` (no `--mcp-skills-dir`) leaves the server exactly as it was
+    /// before the extension existed: no `resources` capability, no
+    /// extension declaration, `skills/*` and `resources/read` unknown.
+    skills: Option<Arc<SkillCatalog>>,
 }
 
 impl McpHandler {
     pub(crate) fn new(rest: Router) -> Self {
-        McpHandler { rest }
+        McpHandler { rest, skills: None }
+    }
+
+    pub(crate) fn with_skills(mut self, skills: Option<Arc<SkillCatalog>>) -> Self {
+        self.skills = skills;
+        self
+    }
+
+    /// `skills/list` and `skills/get`. Params are read from the raw JSON
+    /// rmcp hands custom methods; `_meta` validation for stateless requests
+    /// has already happened in rmcp before this runs.
+    pub(crate) fn do_skills_request(
+        &self,
+        method: &str,
+        params: Option<&Value>,
+    ) -> Result<Value, ErrorData> {
+        let Some(catalog) = self.skills.as_deref() else {
+            return Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                method.to_string(),
+                None,
+            ));
+        };
+        let string_param = |key: &str| -> Result<Option<&str>, ErrorData> {
+            match params.and_then(|p| p.get(key)) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(_) => Err(ErrorData::invalid_params(
+                    format!("`{key}` must be a string"),
+                    None,
+                )),
+            }
+        };
+        match method {
+            "skills/list" => catalog.list(string_param("cursor")?),
+            "skills/get" => {
+                let uri = string_param("uri")?
+                    .ok_or_else(|| ErrorData::invalid_params("missing `uri`", None))?;
+                catalog.get(uri)
+            }
+            _ => Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                method.to_string(),
+                None,
+            )),
+        }
+    }
+
+    pub(crate) fn do_read_resource(&self, uri: &str) -> Result<ReadResourceResult, ErrorData> {
+        let Some(catalog) = self.skills.as_deref() else {
+            return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
+        };
+        // -32602 for an unknown URI: the code the skills spec names for
+        // `resources/read` of a file the server does not serve.
+        let contents = catalog
+            .read(uri)
+            .ok_or_else(|| ErrorData::invalid_params(format!("No resource at {uri}"), None))?;
+        Ok(ReadResourceResult::new(vec![contents])
+            .with_ttl_ms(skills::TTL_MS)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    /// `resources/list` always answers in one page and issues no
+    /// `nextCursor`, so a cursor cannot be honored. Answering with the whole
+    /// list again would look like a page to a client probing pagination; the
+    /// base protocol treats a cursor the server did not issue as invalid
+    /// params.
+    fn reject_cursor(request: Option<PaginatedRequestParams>) -> Result<(), ErrorData> {
+        match request.and_then(|request| request.cursor) {
+            None => Ok(()),
+            Some(cursor) => Err(ErrorData::invalid_params(
+                format!("invalid cursor: {cursor}"),
+                None,
+            )),
+        }
     }
 
     /// The audit id for this request, layered: a valid legacy
@@ -262,7 +345,25 @@ impl McpHandler {
 
 impl ServerHandler for McpHandler {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = match &self.skills {
+            None => ServerCapabilities::builder().enable_tools().build(),
+            // The extension requires the `resources` capability alongside
+            // it: skill files are served through `resources/read`. An empty
+            // settings object = no optional features (`directoryRead` is
+            // not implemented in this slice).
+            Some(_) => {
+                let mut capabilities = ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_resources()
+                    .build();
+                capabilities
+                    .extensions
+                    .get_or_insert_with(Default::default)
+                    .insert(skills::EXTENSION_ID.to_string(), JsonObject::new());
+                capabilities
+            }
+        };
+        ServerInfo::new(capabilities)
             .with_server_info(Implementation::new("skardi", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
     }
@@ -288,16 +389,53 @@ impl ServerHandler for McpHandler {
         .await
         .map(CallToolResponse::from)
     }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Self::reject_cursor(request)?;
+        let resources = self
+            .skills
+            .as_deref()
+            .map(SkillCatalog::resources)
+            .unwrap_or_default();
+        Ok(ListResourcesResult::with_all_items(resources)
+            .with_ttl_ms(skills::TTL_MS)
+            .with_cache_scope(CacheScope::Private))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.do_read_resource(&request.uri)
+            .map(ReadResourceResponse::from)
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        self.do_skills_request(&request.method, request.params.as_ref())
+            .map(CustomResult::new)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::skills::SkillCatalog;
     use axum::extract::State;
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use serde_json::json;
+    use std::fs;
     use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
 
     /// What one synthetic request carried, as the REST layer would see it.
     #[derive(Debug)]
@@ -607,5 +745,98 @@ mod tests {
         assert_eq!(result.is_error, Some(false));
         let seen = probe.take_seen();
         assert_eq!(seen[0].path, "/data_source");
+    }
+
+    // ── Skills over MCP: request routing ─────────────────────────────────
+
+    /// A handler serving one synthetic skill, as the server would after
+    /// `--mcp-skills-dir`.
+    fn handler_with_skills() -> (McpHandler, TempDir) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("demo");
+        fs::create_dir_all(dir.join("references")).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill\n---\n\n# Demo\n",
+        )
+        .unwrap();
+        fs::write(dir.join("references/guide.md"), "# Guide\n").unwrap();
+        let catalog = SkillCatalog::load(tmp.path()).unwrap();
+        let handler = McpHandler::new(probe_router(Probe::new(inventory())))
+            .with_skills(Some(Arc::new(catalog)));
+        (handler, tmp)
+    }
+
+    /// Without `--mcp-skills-dir` both protocol paths answer method-not-found
+    /// rather than an empty catalog.
+    #[tokio::test]
+    async fn skills_requests_without_a_catalog_are_method_not_found() {
+        let (handler, _probe) = handler_with_probe();
+        for method in ["skills/list", "skills/get"] {
+            let err = handler.do_skills_request(method, None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND, "{method}: {err:?}");
+        }
+        let err = handler
+            .do_read_resource("skill://demo/SKILL.md")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND, "{err:?}");
+    }
+
+    /// Params that are not the shape the methods take are invalid params,
+    /// not a panic or a silently empty answer.
+    #[tokio::test]
+    async fn skills_request_rejects_malformed_params() {
+        let (handler, _tmp) = handler_with_skills();
+        let bad_cursor = handler
+            .do_skills_request("skills/list", Some(&json!({"cursor": 3})))
+            .unwrap_err();
+        assert_eq!(bad_cursor.code, ErrorCode::INVALID_PARAMS, "{bad_cursor:?}");
+
+        let missing_uri = handler.do_skills_request("skills/get", None).unwrap_err();
+        assert_eq!(
+            missing_uri.code,
+            ErrorCode::INVALID_PARAMS,
+            "{missing_uri:?}"
+        );
+
+        let bad_uri = handler
+            .do_skills_request("skills/get", Some(&json!({"uri": 7})))
+            .unwrap_err();
+        assert_eq!(bad_uri.code, ErrorCode::INVALID_PARAMS, "{bad_uri:?}");
+
+        let unknown_method = handler
+            .do_skills_request("skills/unknown", Some(&json!({})))
+            .unwrap_err();
+        assert_eq!(
+            unknown_method.code,
+            ErrorCode::METHOD_NOT_FOUND,
+            "{unknown_method:?}"
+        );
+
+        // A cursor the server never issued is invalid, and a well-formed
+        // request still works.
+        let bad_catalog_cursor = handler
+            .do_skills_request("skills/list", Some(&json!({"cursor": "9999"})))
+            .unwrap_err();
+        assert_eq!(
+            bad_catalog_cursor.code,
+            ErrorCode::INVALID_PARAMS,
+            "{bad_catalog_cursor:?}"
+        );
+        let listed = handler
+            .do_skills_request("skills/list", Some(&json!({})))
+            .unwrap();
+        assert_eq!(listed["skills"][0]["uri"], json!("skill://demo/SKILL.md"));
+    }
+
+    /// `resources/list` is always complete, so it has no cursor to hand out;
+    /// one sent back is rejected instead of answered with the whole list.
+    #[tokio::test]
+    async fn list_resources_rejects_a_cursor() {
+        let cursor = PaginatedRequestParams::default().with_cursor(Some("1".into()));
+        let err = McpHandler::reject_cursor(Some(cursor)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+        assert!(McpHandler::reject_cursor(None).is_ok());
+        assert!(McpHandler::reject_cursor(Some(PaginatedRequestParams::default())).is_ok());
     }
 }
