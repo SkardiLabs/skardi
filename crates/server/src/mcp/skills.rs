@@ -68,6 +68,9 @@ struct SkillFile {
     digest: String,
     size: usize,
     mime_type: &'static str,
+    /// The file's own name, unencoded. The URI is percent-encoded, so a
+    /// `resources/list` entry built from it would show `a%20b%23c.md`.
+    name: String,
 }
 
 /// UTF-8 contents go out as `text`, anything else as base64 `blob`, so the
@@ -247,8 +250,7 @@ impl SkillCatalog {
                 let name = skill
                     .and_then(|entry| entry.frontmatter.get("name"))
                     .and_then(Value::as_str)
-                    .or_else(|| uri.rsplit('/').next())
-                    .unwrap_or(uri);
+                    .unwrap_or(&file.name);
                 let mut resource = Resource::new(uri.clone(), name).with_mime_type(file.mime_type);
                 if let Some(description) = skill
                     .and_then(|entry| entry.frontmatter.get("description"))
@@ -412,6 +414,7 @@ fn build_entry(root: &Path, dir: &[String], members: &[&Vec<String>]) -> Result<
             digest,
             size,
             mime_type,
+            name: file_name.to_string(),
         };
         files.push((uri_for(segments), file));
     }
@@ -924,6 +927,13 @@ mod tests {
         write(tmp.path(), "demo/a b#c.md", b"x");
         let catalog = SkillCatalog::load(tmp.path()).unwrap();
         assert!(catalog.read("skill://demo/a%20b%23c.md").is_some());
+        // The URI is encoded; the name a host displays is not.
+        let listed = catalog
+            .resources()
+            .into_iter()
+            .find(|r| r.uri == "skill://demo/a%20b%23c.md")
+            .expect("listed");
+        assert_eq!(listed.name, "a b#c.md");
     }
 
     /// Review on #330: the media type and the text/blob choice disagreed —

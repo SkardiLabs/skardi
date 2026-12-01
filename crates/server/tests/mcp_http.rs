@@ -597,6 +597,50 @@ async fn skills_request(
     Ok(serde_json::to_value(result).unwrap())
 }
 
+/// `skills/get` for one skill, as the entry a host would receive.
+async fn skill_entry(client: &RunningService<RoleClient, ClientInfo>, uri: &str) -> Value {
+    let got = skills_request(client, "skills/get", json!({"uri": uri}))
+        .await
+        .unwrap();
+    assert_eq!(got["resultType"], json!("complete"), "{got}");
+    got["skill"].clone()
+}
+
+/// The completeness rule, against the bytes on disk: every file the skill's
+/// manifest advertises exists under `root` with the digest and size it
+/// claims, and the manifest is exactly the directory's file set. This is
+/// what keeps a checked-out skills tree honest, so it is shared by the
+/// fixture test and the real-checkout one.
+fn assert_manifest_matches_disk(entry: &Value, root: &Path) {
+    let uri = entry["uri"].as_str().expect("skill uri");
+    let prefix = format!(
+        "{}/",
+        uri.strip_suffix("/SKILL.md")
+            .unwrap_or_else(|| panic!("{uri} is not a skill's SKILL.md"))
+    );
+    let mut served: Vec<String> = Vec::new();
+    for resource in entry["resources"].as_array().expect("resources array") {
+        let resource_uri = resource["uri"].as_str().unwrap();
+        let rel = resource_uri
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{resource_uri} is outside {uri}"));
+        let bytes = std::fs::read(root.join(rel)).unwrap_or_else(|e| panic!("{resource_uri}: {e}"));
+        assert_eq!(
+            resource["digest"],
+            json!(sha256_digest(&bytes)),
+            "{resource_uri}"
+        );
+        assert_eq!(resource["size"], json!(bytes.len()), "{resource_uri}");
+        served.push(rel.to_string());
+    }
+    served.sort();
+    assert_eq!(
+        served,
+        files_on_disk(root),
+        "manifest must be complete for {uri}"
+    );
+}
+
 async fn discover_client(addr: SocketAddr) -> RunningService<RoleClient, ClientInfo> {
     let transport = StreamableHttpClientTransport::from_uri(mcp_uri(addr));
     ClientInfo::default()
@@ -670,30 +714,10 @@ async fn skills_extension_serves_the_fixture_skills() {
 
     // skills/get returns the same entry: a complete manifest of the
     // directory, each digest and size computed from the bytes on disk.
-    let got = skills_request(&client, "skills/get", json!({"uri": ALPHA_URI}))
-        .await
-        .unwrap();
-    assert_eq!(got["resultType"], json!("complete"), "{got}");
-    let entry = &got["skill"];
-    assert_eq!(entry, listed_entry, "list and get describe one entry");
+    let entry = skill_entry(&client, ALPHA_URI).await;
+    assert_eq!(&entry, listed_entry, "list and get describe one entry");
     let skill_root = skills_dir.join("alpha");
-    let mut served: Vec<String> = Vec::new();
-    for resource in entry["resources"].as_array().expect("resources array") {
-        let uri = resource["uri"].as_str().unwrap();
-        let rel = uri
-            .strip_prefix("skill://alpha/")
-            .unwrap_or_else(|| panic!("{uri} is outside the skill"));
-        let bytes = std::fs::read(skill_root.join(rel)).unwrap();
-        assert_eq!(resource["digest"], json!(sha256_digest(&bytes)), "{uri}");
-        assert_eq!(resource["size"], json!(bytes.len()), "{uri}");
-        served.push(rel.to_string());
-    }
-    served.sort();
-    assert_eq!(
-        served,
-        files_on_disk(&skill_root),
-        "manifest must be complete"
-    );
+    assert_manifest_matches_disk(&entry, &skill_root);
 
     // The enclosing skill's manifest covers the nested skill's files too.
     let outer = skills_request(
@@ -841,11 +865,9 @@ async fn skills_extension_loads_a_real_skardi_skills_checkout() {
         eprintln!("skipping: set SKARDI_SKILLS_DIR to a skardi-skills checkout to run");
         return;
     };
+    let root = PathBuf::from(dir);
     let (state, _tmp) = make_app_state(AuthLayer::None, None).await;
-    let state = state
-        .with_mcp_skills(Some(PathBuf::from(dir)))
-        .await
-        .unwrap();
+    let state = state.with_mcp_skills(Some(root.clone())).await.unwrap();
     let addr = serve(state).await;
     let client = discover_client(addr).await;
 
@@ -859,10 +881,13 @@ async fn skills_extension_loads_a_real_skardi_skills_checkout() {
     );
     for skill in skills {
         let uri = skill["uri"].as_str().unwrap();
-        let got = skills_request(&client, "skills/get", json!({"uri": uri}))
-            .await
-            .unwrap();
-        assert_eq!(got["skill"], *skill, "list and get must agree for {uri}");
+        let entry = skill_entry(&client, uri).await;
+        assert_eq!(&entry, skill, "list and get must agree for {uri}");
+        let path = uri
+            .trim_start_matches("skill://")
+            .strip_suffix("/SKILL.md")
+            .unwrap_or_else(|| panic!("{uri} is not a skill's SKILL.md"));
+        assert_manifest_matches_disk(&entry, &root.join(path));
     }
     client.cancel().await.unwrap();
 }

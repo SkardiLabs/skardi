@@ -428,11 +428,14 @@ impl ServerHandler for McpHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::skills::SkillCatalog;
     use axum::extract::State;
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use serde_json::json;
+    use std::fs;
     use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
 
     /// What one synthetic request carried, as the REST layer would see it.
     #[derive(Debug)]
@@ -748,17 +751,17 @@ mod tests {
 
     /// A handler serving one synthetic skill, as the server would after
     /// `--mcp-skills-dir`.
-    fn handler_with_skills() -> (McpHandler, tempfile::TempDir) {
-        let tmp = tempfile::TempDir::new().unwrap();
+    fn handler_with_skills() -> (McpHandler, TempDir) {
+        let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("demo");
-        std::fs::create_dir_all(dir.join("references")).unwrap();
-        std::fs::write(
+        fs::create_dir_all(dir.join("references")).unwrap();
+        fs::write(
             dir.join("SKILL.md"),
             "---\nname: demo\ndescription: A demo skill\n---\n\n# Demo\n",
         )
         .unwrap();
-        std::fs::write(dir.join("references/guide.md"), "# Guide\n").unwrap();
-        let catalog = crate::mcp::skills::SkillCatalog::load(tmp.path()).unwrap();
+        fs::write(dir.join("references/guide.md"), "# Guide\n").unwrap();
+        let catalog = SkillCatalog::load(tmp.path()).unwrap();
         let handler = McpHandler::new(probe_router(Probe::new(inventory())))
             .with_skills(Some(Arc::new(catalog)));
         (handler, tmp)
