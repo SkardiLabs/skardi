@@ -60,10 +60,32 @@ const MAX_COMPATIBILITY_CHARS: usize = 500;
 /// One file of the snapshot, addressed by its `skill://` URI.
 #[derive(Debug)]
 struct SkillFile {
-    bytes: Vec<u8>,
-    /// `sha256:` + 64 lowercase hex chars over `bytes`.
+    /// The contents, already in the form `resources/read` answers in. The
+    /// catalog never changes after load, so encoding once here is the whole
+    /// cost of a read (plus the copy the response type needs).
+    encoded: Encoded,
+    /// `sha256:` + 64 lowercase hex chars over the bytes.
     digest: String,
+    size: usize,
     mime_type: &'static str,
+}
+
+/// UTF-8 contents go out as `text`, anything else as base64 `blob`, so the
+/// text/blob choice and the media type are decided together at load and can
+/// never disagree.
+#[derive(Debug)]
+enum Encoded {
+    Text(String),
+    Blob(String),
+}
+
+/// One entry of a skill's manifest, computed once at load so `skills/list`
+/// does not reassemble it per page.
+#[derive(Debug)]
+struct ManifestEntry {
+    uri: String,
+    digest: String,
+    size: usize,
 }
 
 #[derive(Debug)]
@@ -73,7 +95,7 @@ struct SkillEntry {
     frontmatter: JsonObject,
     /// Every file under the skill directory (nested skills included, per
     /// the spec's completeness rule), sorted, `SKILL.md` among them.
-    resource_uris: Vec<String>,
+    manifest: Vec<ManifestEntry>,
 }
 
 /// The skills a server serves, keyed for both protocol paths: entries by
@@ -201,49 +223,49 @@ impl SkillCatalog {
     }
 
     /// `resources/read` contents for a skill file, `None` when the URI is
-    /// not one. UTF-8 files go out as `text` (byte-identical to what the
-    /// digest covers); anything else as base64 `blob`.
+    /// not one. The encoding was chosen at load (see [`Encoded`]), so a read
+    /// is a lookup and a clone.
     pub(crate) fn read(&self, uri: &str) -> Option<ResourceContents> {
         let file = self.files.get(uri)?;
-        let contents = match from_utf8(&file.bytes) {
-            Ok(text) => ResourceContents::text(text, uri),
-            Err(_) => ResourceContents::blob(BASE64.encode(&file.bytes), uri),
+        let contents = match &file.encoded {
+            Encoded::Text(text) => ResourceContents::text(text.clone(), uri),
+            Encoded::Blob(blob) => ResourceContents::blob(blob.clone(), uri),
         };
         Some(contents.with_mime_type(file.mime_type))
     }
 
-    /// One `resources/list` entry per skill's `SKILL.md`, with the metadata
-    /// the spec recommends (§ Resource Metadata), so a client that does not
-    /// implement the extension still sees the skills as ordinary resources.
-    /// Supporting files are reachable by `resources/read` but not listed:
-    /// the extension's manifest is where they are enumerated.
-    pub(crate) fn skill_md_resources(&self) -> Vec<Resource> {
-        self.skills
-            .values()
-            .map(|entry| {
-                let name = entry.frontmatter.get("name").and_then(Value::as_str);
-                let description = entry.frontmatter.get("description").and_then(Value::as_str);
-                let mut resource = Resource::new(entry.uri.clone(), name.unwrap_or_default())
-                    .with_mime_type("text/markdown");
-                if let Some(description) = description {
+    /// One `resources/list` entry per served file — every `SKILL.md` with
+    /// the metadata the spec recommends (§ Resource Metadata), and every
+    /// supporting file under it. Listing exactly what `resources/read`
+    /// serves is what lets a host without the extension discover the
+    /// `references/` files a `SKILL.md` tells it to read.
+    pub(crate) fn resources(&self) -> Vec<Resource> {
+        self.files
+            .iter()
+            .map(|(uri, file)| {
+                let skill = self.skills.get(uri);
+                let name = skill
+                    .and_then(|entry| entry.frontmatter.get("name"))
+                    .and_then(Value::as_str)
+                    .or_else(|| uri.rsplit('/').next())
+                    .unwrap_or(uri);
+                let mut resource = Resource::new(uri.clone(), name).with_mime_type(file.mime_type);
+                if let Some(description) = skill
+                    .and_then(|entry| entry.frontmatter.get("description"))
+                    .and_then(Value::as_str)
+                {
                     resource = resource.with_description(description);
                 }
-                if let Some(file) = self.files.get(&entry.uri) {
-                    resource = resource.with_size(file.bytes.len() as u64);
-                }
-                resource
+                resource.with_size(file.size as u64)
             })
             .collect()
     }
 
     fn entry_json(&self, entry: &SkillEntry) -> Value {
         let resources: Vec<Value> = entry
-            .resource_uris
+            .manifest
             .iter()
-            .filter_map(|uri| {
-                let file = self.files.get(uri)?;
-                Some(json!({"uri": uri, "digest": file.digest, "size": file.bytes.len()}))
-            })
+            .map(|file| json!({"uri": file.uri, "digest": file.digest, "size": file.size}))
             .collect();
         json!({
             "uri": entry.uri,
@@ -355,19 +377,41 @@ fn build_entry(root: &Path, dir: &[String], members: &[&Vec<String>]) -> Result<
         bail!("{declared} bytes exceeds the {MAX_BYTES_PER_SKILL}-byte limit");
     }
 
+    // A nested skill's files are members of the enclosing skill as well, so
+    // they are read and digested once per enclosing skill and the catalog's
+    // `extend` then writes the same keys twice with identical values. That
+    // overwrite is not a bug: the spec's completeness rule requires an
+    // enclosing manifest to list nested files. Startup-only cost.
     let mut files = Vec::with_capacity(members.len());
     let mut total = 0usize;
     let mut skill_md: Option<Vec<u8>> = None;
     for (segments, path) in members.iter().zip(&paths) {
         let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         total += bytes.len();
-        if segments.len() == dir.len() + 1 && segments.last().is_some_and(|s| s == SKILL_MD) {
+        let size = bytes.len();
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let is_skill_md =
+            segments.len() == dir.len() + 1 && segments.last().is_some_and(|s| s == SKILL_MD);
+        if is_skill_md {
             skill_md = Some(bytes.clone());
         }
+        let file_name = segments.last().map(String::as_str).unwrap_or_default();
+        // Text-ness and media type are settled together here: a file served
+        // as `blob` cannot claim a text media type, and a text file with an
+        // unknown extension is `text/plain`, not `application/octet-stream`.
+        let encoded = match String::from_utf8(bytes) {
+            Ok(text) => Encoded::Text(text),
+            Err(e) => Encoded::Blob(BASE64.encode(e.as_bytes())),
+        };
+        let mime_type = match &encoded {
+            Encoded::Text(_) => text_mime_type(file_name),
+            Encoded::Blob(_) => "application/octet-stream",
+        };
         let file = SkillFile {
-            digest: format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
-            mime_type: mime_type(segments.last().map(String::as_str).unwrap_or_default()),
-            bytes,
+            encoded,
+            digest,
+            size,
+            mime_type,
         };
         files.push((uri_for(segments), file));
     }
@@ -404,12 +448,19 @@ fn build_entry(root: &Path, dir: &[String], members: &[&Vec<String>]) -> Result<
 
     let mut skill_md_path = dir.to_vec();
     skill_md_path.push(SKILL_MD.to_string());
-    let mut resource_uris: Vec<String> = files.iter().map(|(uri, _)| uri.clone()).collect();
-    resource_uris.sort();
+    let mut manifest: Vec<ManifestEntry> = files
+        .iter()
+        .map(|(uri, file)| ManifestEntry {
+            uri: uri.clone(),
+            digest: file.digest.clone(),
+            size: file.size,
+        })
+        .collect();
+    manifest.sort_by(|a, b| a.uri.cmp(&b.uri));
     let entry = SkillEntry {
         uri: uri_for(&skill_md_path),
         frontmatter,
-        resource_uris,
+        manifest,
     };
     Ok((entry, files))
 }
@@ -495,7 +546,12 @@ fn validate_optional_fields(frontmatter: &JsonObject) -> Result<()> {
     Ok(())
 }
 
-fn mime_type(file_name: &str) -> &'static str {
+/// Media type of a file served as `text`. Whether a file is text at all is
+/// decided by its bytes (see [`Encoded`]), so this never has to answer for a
+/// binary file and cannot contradict how the contents are encoded. Unknown
+/// text extensions are `text/plain`, the honest label for "readable, type
+/// unknown".
+fn text_mime_type(file_name: &str) -> &'static str {
     let ext = file_name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase());
@@ -503,11 +559,16 @@ fn mime_type(file_name: &str) -> &'static str {
         Some("md") => "text/markdown",
         Some("py") => "text/x-python",
         Some("sh") => "text/x-shellscript",
-        Some("yaml") | Some("yml") => "application/yaml",
+        Some("yaml" | "yml") => "application/yaml",
         Some("json") => "application/json",
         Some("toml") => "application/toml",
-        Some("txt") | Some("tpl") => "text/plain",
-        _ => "application/octet-stream",
+        Some("sql") => "application/sql",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("js" | "mjs") => "text/javascript",
+        Some("ts") => "text/typescript",
+        _ => "text/plain",
     }
 }
 
@@ -863,5 +924,71 @@ mod tests {
         write(tmp.path(), "demo/a b#c.md", b"x");
         let catalog = SkillCatalog::load(tmp.path()).unwrap();
         assert!(catalog.read("skill://demo/a%20b%23c.md").is_some());
+    }
+
+    /// Review on #330: the media type and the text/blob choice disagreed —
+    /// a `.sql` file went out as `text` labelled `application/octet-stream`,
+    /// and a non-UTF-8 `.md` as a `blob` labelled `text/markdown`.
+    #[test]
+    fn media_type_agrees_with_how_the_file_is_encoded() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "demo/SKILL.md", DEMO_MD.as_bytes());
+        write(tmp.path(), "demo/fixtures/seed.sql", b"select 1;\n");
+        write(tmp.path(), "demo/notes.weird", b"plain words\n");
+        write(tmp.path(), "demo/bad.md", &[0xff, 0xfe, 0x00]);
+
+        let catalog = SkillCatalog::load(tmp.path()).unwrap();
+        let mime = |uri: &str| match catalog.read(uri).unwrap() {
+            ResourceContents::TextResourceContents { mime_type, .. } => {
+                format!("text:{}", mime_type.unwrap_or_default())
+            }
+            ResourceContents::BlobResourceContents { mime_type, .. } => {
+                format!("blob:{}", mime_type.unwrap_or_default())
+            }
+            other => panic!("unexpected contents: {other:?}"),
+        };
+        assert_eq!(
+            mime("skill://demo/fixtures/seed.sql"),
+            "text:application/sql"
+        );
+        // A readable file with an unknown extension is text, not a binary
+        // stream; an unreadable one is a blob whatever its extension says.
+        assert_eq!(mime("skill://demo/notes.weird"), "text:text/plain");
+        assert_eq!(mime("skill://demo/bad.md"), "blob:application/octet-stream");
+    }
+
+    /// `resources/list` and `resources/read` cover the same set: a host
+    /// without the extension has no other way to find `references/` files
+    /// the `SKILL.md` tells it to read.
+    #[test]
+    fn resources_list_every_file_that_read_serves() {
+        let tmp = demo_root();
+        let catalog = SkillCatalog::load(tmp.path()).unwrap();
+        let resources = catalog.resources();
+        let mut uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+        uris.sort();
+        assert_eq!(
+            uris,
+            vec![
+                "skill://demo/SKILL.md",
+                "skill://demo/assets/logo.bin",
+                "skill://demo/references/guide.md",
+            ]
+        );
+        let skill_md = resources
+            .iter()
+            .find(|r| r.uri == "skill://demo/SKILL.md")
+            .unwrap();
+        assert_eq!(skill_md.name, "demo");
+        assert_eq!(skill_md.description.as_deref(), Some("A demo skill"));
+        assert_eq!(skill_md.mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(skill_md.size, Some(DEMO_MD.len() as u64));
+
+        let guide = resources
+            .iter()
+            .find(|r| r.uri == "skill://demo/references/guide.md")
+            .unwrap();
+        assert_eq!(guide.name, "guide.md");
+        assert_eq!(guide.description, None);
     }
 }

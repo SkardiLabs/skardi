@@ -137,6 +137,21 @@ impl McpHandler {
             .with_cache_scope(CacheScope::Private))
     }
 
+    /// `resources/list` always answers in one page and issues no
+    /// `nextCursor`, so a cursor cannot be honored. Answering with the whole
+    /// list again would look like a page to a client probing pagination; the
+    /// base protocol treats a cursor the server did not issue as invalid
+    /// params.
+    fn reject_cursor(request: Option<PaginatedRequestParams>) -> Result<(), ErrorData> {
+        match request.and_then(|request| request.cursor) {
+            None => Ok(()),
+            Some(cursor) => Err(ErrorData::invalid_params(
+                format!("invalid cursor: {cursor}"),
+                None,
+            )),
+        }
+    }
+
     /// The audit id for this request, layered: a valid legacy
     /// `Mcp-Session-Id` groups the session's calls together (matching the
     /// stdio bridge's per-connection grouping); anything else — a stateless
@@ -377,13 +392,14 @@ impl ServerHandler for McpHandler {
 
     async fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        Self::reject_cursor(request)?;
         let resources = self
             .skills
             .as_deref()
-            .map(SkillCatalog::skill_md_resources)
+            .map(SkillCatalog::resources)
             .unwrap_or_default();
         Ok(ListResourcesResult::with_all_items(resources)
             .with_ttl_ms(skills::TTL_MS)
@@ -726,5 +742,98 @@ mod tests {
         assert_eq!(result.is_error, Some(false));
         let seen = probe.take_seen();
         assert_eq!(seen[0].path, "/data_source");
+    }
+
+    // ── Skills over MCP: request routing ─────────────────────────────────
+
+    /// A handler serving one synthetic skill, as the server would after
+    /// `--mcp-skills-dir`.
+    fn handler_with_skills() -> (McpHandler, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("demo");
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: A demo skill\n---\n\n# Demo\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("references/guide.md"), "# Guide\n").unwrap();
+        let catalog = crate::mcp::skills::SkillCatalog::load(tmp.path()).unwrap();
+        let handler = McpHandler::new(probe_router(Probe::new(inventory())))
+            .with_skills(Some(Arc::new(catalog)));
+        (handler, tmp)
+    }
+
+    /// Without `--mcp-skills-dir` both protocol paths answer method-not-found
+    /// rather than an empty catalog.
+    #[tokio::test]
+    async fn skills_requests_without_a_catalog_are_method_not_found() {
+        let (handler, _probe) = handler_with_probe();
+        for method in ["skills/list", "skills/get"] {
+            let err = handler.do_skills_request(method, None).unwrap_err();
+            assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND, "{method}: {err:?}");
+        }
+        let err = handler
+            .do_read_resource("skill://demo/SKILL.md")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND, "{err:?}");
+    }
+
+    /// Params that are not the shape the methods take are invalid params,
+    /// not a panic or a silently empty answer.
+    #[tokio::test]
+    async fn skills_request_rejects_malformed_params() {
+        let (handler, _tmp) = handler_with_skills();
+        let bad_cursor = handler
+            .do_skills_request("skills/list", Some(&json!({"cursor": 3})))
+            .unwrap_err();
+        assert_eq!(bad_cursor.code, ErrorCode::INVALID_PARAMS, "{bad_cursor:?}");
+
+        let missing_uri = handler.do_skills_request("skills/get", None).unwrap_err();
+        assert_eq!(
+            missing_uri.code,
+            ErrorCode::INVALID_PARAMS,
+            "{missing_uri:?}"
+        );
+
+        let bad_uri = handler
+            .do_skills_request("skills/get", Some(&json!({"uri": 7})))
+            .unwrap_err();
+        assert_eq!(bad_uri.code, ErrorCode::INVALID_PARAMS, "{bad_uri:?}");
+
+        let unknown_method = handler
+            .do_skills_request("skills/unknown", Some(&json!({})))
+            .unwrap_err();
+        assert_eq!(
+            unknown_method.code,
+            ErrorCode::METHOD_NOT_FOUND,
+            "{unknown_method:?}"
+        );
+
+        // A cursor the server never issued is invalid, and a well-formed
+        // request still works.
+        let bad_catalog_cursor = handler
+            .do_skills_request("skills/list", Some(&json!({"cursor": "9999"})))
+            .unwrap_err();
+        assert_eq!(
+            bad_catalog_cursor.code,
+            ErrorCode::INVALID_PARAMS,
+            "{bad_catalog_cursor:?}"
+        );
+        let listed = handler
+            .do_skills_request("skills/list", Some(&json!({})))
+            .unwrap();
+        assert_eq!(listed["skills"][0]["uri"], json!("skill://demo/SKILL.md"));
+    }
+
+    /// `resources/list` is always complete, so it has no cursor to hand out;
+    /// one sent back is rejected instead of answered with the whole list.
+    #[tokio::test]
+    async fn list_resources_rejects_a_cursor() {
+        let cursor = PaginatedRequestParams::default().with_cursor(Some("1".into()));
+        let err = McpHandler::reject_cursor(Some(cursor)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{err:?}");
+        assert!(McpHandler::reject_cursor(None).is_ok());
+        assert!(McpHandler::reject_cursor(Some(PaginatedRequestParams::default())).is_ok());
     }
 }

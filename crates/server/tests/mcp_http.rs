@@ -531,32 +531,33 @@ async fn stateless_pipeline_call_records_a_uuid_audit_session_id() {
 // ── Skills over MCP (io.modelcontextprotocol/skills) ─────────────────────
 
 const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
-const AUTO_CONTEXT_URI: &str = "skill://auto-context/SKILL.md";
+const ALPHA_URI: &str = "skill://alpha/SKILL.md";
 
-/// The skills the suite serves: the skardi-skills checkout pinned by the
-/// `vendor/skardi-skills` git submodule — the single copy of these files
-/// in this repository, and the commit the assertions below are run
-/// against. Fails loudly rather than skipping when the submodule is not
-/// checked out, so CI cannot pass without exercising it.
-fn pinned_skills_dir() -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/skardi-skills/skills");
+/// The skills the suite serves: a committed tree under `tests/fixtures/skills`,
+/// holding exactly what the contract needs — a plain skill with a reference, a
+/// SQL fixture and a binary asset, plus an enclosing skill with a nested one.
+/// Committed rather than checked out so `cargo test` needs no network, no
+/// submodule init and no second repository's CI.
+fn fixture_skills_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skills");
     assert!(
-        dir.join("auto-context/SKILL.md").is_file(),
-        "vendor/skardi-skills is not checked out at {}: run \
-         `git submodule update --init vendor/skardi-skills`",
+        dir.join("alpha/SKILL.md").is_file(),
+        "missing skills fixture at {}",
         dir.display()
     );
     dir
 }
 
-/// Every regular file under `dir` (dot-entries excluded, as the server
-/// excludes them), relative and `/`-joined.
+/// Every regular file under `dir`, relative and `/`-joined, skipping what the
+/// server skips: dot-entries and Python bytecode caches. Leaving `__pycache__`
+/// in would make "the manifest is complete" fail after anyone runs a fixture's
+/// script in place.
 fn files_on_disk(dir: &Path) -> Vec<String> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
-            if name.starts_with('.') {
+            if name.starts_with('.') || name == "__pycache__" || name.ends_with(".pyc") {
                 continue;
             }
             let path = entry.path();
@@ -606,13 +607,13 @@ async fn discover_client(addr: SocketAddr) -> RunningService<RoleClient, ClientI
 
 /// The acceptance path end to end, on the protocol revision the extension
 /// is specified against: discovery declares the extension (with the
-/// `resources` capability it depends on), `skills/list` carries
-/// auto-context, `skills/get` returns its complete manifest, and every
-/// digest and size matches the bytes in the pinned checkout — including
-/// the `SKILL.md` that `resources/read` returns verbatim.
+/// `resources` capability it depends on), `skills/list` carries the fixture
+/// skills, `skills/get` returns a complete manifest, and every digest and
+/// size matches the bytes on disk — including the `SKILL.md` that
+/// `resources/read` returns verbatim.
 #[tokio::test]
-async fn skills_extension_serves_the_pinned_auto_context_skill() {
-    let skills_dir = pinned_skills_dir();
+async fn skills_extension_serves_the_fixture_skills() {
+    let skills_dir = fixture_skills_dir();
     let (state, _tmp) = make_app_state(AuthLayer::None, None).await;
     let state = state
         .with_mcp_skills(Some(skills_dir.clone()))
@@ -630,7 +631,7 @@ async fn skills_extension_serves_the_pinned_auto_context_skill() {
         "the extension requires the resources capability"
     );
 
-    // skills/list carries auto-context with its frontmatter verbatim.
+    // skills/list carries the fixture skills with their frontmatter verbatim.
     let listed = skills_request(&client, "skills/list", json!({}))
         .await
         .unwrap();
@@ -640,18 +641,13 @@ async fn skills_extension_serves_the_pinned_auto_context_skill() {
         "{listed}"
     );
     let skills = listed["skills"].as_array().expect("skills array");
-    // Every skill in the pinned checkout is served — nothing is dropped
-    // silently, and nothing else is added (one page: fewer than PAGE_SIZE).
-    let mut expected: Vec<String> = std::fs::read_dir(&skills_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.join("SKILL.md").is_file())
-        .map(|path| {
-            format!(
-                "skill://{}/SKILL.md",
-                path.file_name().unwrap().to_string_lossy()
-            )
-        })
+    // Every skill in the fixture is served — nothing is dropped silently,
+    // and nothing else is added (one page: fewer than PAGE_SIZE). Nested
+    // skills are listed flat, under their full path.
+    let mut expected: Vec<String> = files_on_disk(&skills_dir)
+        .into_iter()
+        .filter(|rel| rel.ends_with("SKILL.md"))
+        .map(|rel| format!("skill://{rel}"))
         .collect();
     expected.sort();
     let mut served_uris: Vec<String> = skills
@@ -659,28 +655,33 @@ async fn skills_extension_serves_the_pinned_auto_context_skill() {
         .map(|s| s["uri"].as_str().unwrap().to_string())
         .collect();
     served_uris.sort();
-    assert_eq!(served_uris, expected, "skills/list covers the checkout");
+    assert_eq!(served_uris, expected, "skills/list covers the fixture");
+    // The nested skill is listed on its own, flat, next to its parent.
+    assert!(
+        served_uris.contains(&"skill://outer/inner/SKILL.md".to_string()),
+        "{served_uris:?}"
+    );
     let listed_entry = skills
         .iter()
-        .find(|s| s["uri"] == json!(AUTO_CONTEXT_URI))
-        .unwrap_or_else(|| panic!("auto-context not listed: {listed}"));
-    assert_eq!(listed_entry["frontmatter"]["name"], json!("auto-context"));
+        .find(|s| s["uri"] == json!(ALPHA_URI))
+        .unwrap_or_else(|| panic!("alpha not listed: {listed}"));
+    assert_eq!(listed_entry["frontmatter"]["name"], json!("alpha"));
     assert!(listed_entry["frontmatter"]["description"].is_string());
 
     // skills/get returns the same entry: a complete manifest of the
     // directory, each digest and size computed from the bytes on disk.
-    let got = skills_request(&client, "skills/get", json!({"uri": AUTO_CONTEXT_URI}))
+    let got = skills_request(&client, "skills/get", json!({"uri": ALPHA_URI}))
         .await
         .unwrap();
     assert_eq!(got["resultType"], json!("complete"), "{got}");
     let entry = &got["skill"];
     assert_eq!(entry, listed_entry, "list and get describe one entry");
-    let skill_root = skills_dir.join("auto-context");
+    let skill_root = skills_dir.join("alpha");
     let mut served: Vec<String> = Vec::new();
     for resource in entry["resources"].as_array().expect("resources array") {
         let uri = resource["uri"].as_str().unwrap();
         let rel = uri
-            .strip_prefix("skill://auto-context/")
+            .strip_prefix("skill://alpha/")
             .unwrap_or_else(|| panic!("{uri} is outside the skill"));
         let bytes = std::fs::read(skill_root.join(rel)).unwrap();
         assert_eq!(resource["digest"], json!(sha256_digest(&bytes)), "{uri}");
@@ -694,9 +695,32 @@ async fn skills_extension_serves_the_pinned_auto_context_skill() {
         "manifest must be complete"
     );
 
+    // The enclosing skill's manifest covers the nested skill's files too.
+    let outer = skills_request(
+        &client,
+        "skills/get",
+        json!({"uri": "skill://outer/SKILL.md"}),
+    )
+    .await
+    .unwrap();
+    let outer_uris: Vec<&str> = outer["skill"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert!(
+        outer_uris.contains(&"skill://outer/inner/SKILL.md"),
+        "{outer_uris:?}"
+    );
+    assert!(
+        outer_uris.contains(&"skill://outer/inner/notes.md"),
+        "{outer_uris:?}"
+    );
+
     // resources/read returns SKILL.md verbatim, matching its manifest entry.
     let read = client
-        .read_resource(ReadResourceRequestParams::new(AUTO_CONTEXT_URI))
+        .read_resource(ReadResourceRequestParams::new(ALPHA_URI))
         .await
         .unwrap();
     let on_disk = std::fs::read(skill_root.join("SKILL.md")).unwrap();
@@ -716,42 +740,83 @@ async fn skills_extension_serves_the_pinned_auto_context_skill() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["uri"] == json!(AUTO_CONTEXT_URI))
+        .find(|r| r["uri"] == json!(ALPHA_URI))
         .expect("manifest lists SKILL.md itself");
     assert_eq!(
         skill_md_entry["digest"],
         json!(sha256_digest(text.as_bytes()))
     );
 
-    // resources/list shows each SKILL.md with the spec's recommended
-    // metadata, for hosts that do not implement the extension.
+    // resources/list shows every served file — the SKILL.md entries with the
+    // spec's recommended metadata, and the supporting files whose URIs the
+    // manifest names, so a host without the extension can still find them.
     let resources = client.list_all_resources().await.unwrap();
-    let listed = resources
+    let listed_uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    let listed_skill_md = resources
         .iter()
-        .find(|r| r.uri == AUTO_CONTEXT_URI)
+        .find(|r| r.uri == ALPHA_URI)
         .unwrap_or_else(|| panic!("SKILL.md not in resources/list: {resources:?}"));
-    assert_eq!(listed.name, "auto-context");
-    assert_eq!(listed.mime_type.as_deref(), Some("text/markdown"));
-    assert_eq!(listed.size, Some(on_disk.len() as u64));
+    assert_eq!(listed_skill_md.name, "alpha");
+    assert_eq!(listed_skill_md.mime_type.as_deref(), Some("text/markdown"));
+    assert_eq!(listed_skill_md.size, Some(on_disk.len() as u64));
     assert_eq!(
-        listed.description.as_deref(),
+        listed_skill_md.description.as_deref(),
         entry["frontmatter"]["description"].as_str()
     );
-    assert!(
-        resources.iter().all(|r| r.uri.ends_with("/SKILL.md")),
-        "only SKILL.md entries are listed: {resources:?}"
+    let guide = resources
+        .iter()
+        .find(|r| r.uri == "skill://alpha/references/guide.md")
+        .unwrap_or_else(|| panic!("reference not listed: {listed_uris:?}"));
+    assert_eq!(guide.name, "guide.md");
+    assert_eq!(guide.description, None);
+    assert_eq!(guide.mime_type.as_deref(), Some("text/markdown"));
+    assert_eq!(
+        listed_uris.len(),
+        files_on_disk(&skills_dir).len(),
+        "resources/list covers every served file: {listed_uris:?}"
     );
 
-    // A supporting file is readable at the URI the manifest gives it.
-    let reference = "skill://auto-context/references/troubleshooting.md";
+    // A supporting file is readable at the URI the manifest gives it, and
+    // its encoding and media type agree.
     let read = client
-        .read_resource(ReadResourceRequestParams::new(reference))
+        .read_resource(ReadResourceRequestParams::new(
+            "skill://alpha/references/guide.md",
+        ))
         .await
         .unwrap();
     assert!(
         matches!(
             &read.contents[..],
-            [ResourceContents::TextResourceContents { .. }]
+            [ResourceContents::TextResourceContents { mime_type: Some(mime), .. }]
+                if mime == "text/markdown"
+        ),
+        "{read:?}"
+    );
+    let read = client
+        .read_resource(ReadResourceRequestParams::new(
+            "skill://alpha/fixtures/seed.sql",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &read.contents[..],
+            [ResourceContents::TextResourceContents { mime_type: Some(mime), .. }]
+                if mime == "application/sql"
+        ),
+        "{read:?}"
+    );
+    let read = client
+        .read_resource(ReadResourceRequestParams::new(
+            "skill://alpha/assets/logo.bin",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &read.contents[..],
+            [ResourceContents::BlobResourceContents { mime_type: Some(mime), .. }]
+                if mime == "application/octet-stream"
         ),
         "{read:?}"
     );
@@ -759,11 +824,60 @@ async fn skills_extension_serves_the_pinned_auto_context_skill() {
     client.cancel().await.unwrap();
 }
 
+/// The contract, run against the real skills when someone points the suite at
+/// a skardi-skills checkout. Ignored by default: it needs a directory this
+/// repository does not carry, and the fixture above already proves the
+/// contract. Used when changing what gets served — how the real skills behave
+/// is not something a synthetic tree can answer.
+#[tokio::test]
+#[ignore = "needs SKARDI_SKILLS_DIR pointing at a skardi-skills checkout"]
+async fn skills_extension_loads_a_real_skardi_skills_checkout() {
+    let dir = std::env::var("SKARDI_SKILLS_DIR")
+        .expect("set SKARDI_SKILLS_DIR to a skardi-skills checkout (…/skills)");
+    let (state, _tmp) = make_app_state(AuthLayer::None, None).await;
+    let state = state
+        .with_mcp_skills(Some(PathBuf::from(dir)))
+        .await
+        .unwrap();
+    let addr = serve(state).await;
+    let client = discover_client(addr).await;
+
+    let listed = skills_request(&client, "skills/list", json!({}))
+        .await
+        .unwrap();
+    let skills = listed["skills"].as_array().expect("skills array");
+    assert!(
+        !skills.is_empty(),
+        "a real checkout must serve at least one skill: {listed}"
+    );
+    for skill in skills {
+        let uri = skill["uri"].as_str().unwrap();
+        let got = skills_request(&client, "skills/get", json!({"uri": uri}))
+            .await
+            .unwrap();
+        assert_eq!(got["skill"], *skill, "list and get must agree for {uri}");
+    }
+    client.cancel().await.unwrap();
+}
+
+/// The JSON-RPC error a client sees, asserted on the code rather than on
+/// `Debug` output, which is not part of rmcp's contract.
+fn assert_invalid_params(err: rmcp::ServiceError, what: &str) {
+    match err {
+        rmcp::ServiceError::McpError(e) => assert_eq!(
+            e.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{what}: {e:?}"
+        ),
+        other => panic!("{what}: expected a JSON-RPC error, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn skills_get_and_read_reject_unknown_uris_as_invalid_params() {
     let (state, _tmp) = make_app_state(AuthLayer::None, None).await;
     let state = state
-        .with_mcp_skills(Some(pinned_skills_dir()))
+        .with_mcp_skills(Some(fixture_skills_dir()))
         .await
         .unwrap();
     let addr = serve(state).await;
@@ -776,12 +890,12 @@ async fn skills_get_and_read_reject_unknown_uris_as_invalid_params() {
     )
     .await
     .unwrap_err();
-    assert!(format!("{err:?}").contains("-32602"), "{err:?}");
+    assert_invalid_params(err, "skills/get of an unknown skill");
     let err = client
         .read_resource(ReadResourceRequestParams::new("skill://nope/SKILL.md"))
         .await
         .unwrap_err();
-    assert!(format!("{err:?}").contains("-32602"), "{err:?}");
+    assert_invalid_params(err, "resources/read of an unknown file");
 
     client.cancel().await.unwrap();
 }
@@ -822,7 +936,7 @@ async fn without_a_skills_dir_nothing_is_declared() {
 async fn legacy_initialize_also_declares_the_extension() {
     let (state, _tmp) = make_app_state(AuthLayer::None, None).await;
     let state = state
-        .with_mcp_skills(Some(pinned_skills_dir()))
+        .with_mcp_skills(Some(fixture_skills_dir()))
         .await
         .unwrap();
     let addr = serve(state).await;
@@ -850,7 +964,7 @@ async fn skills_requests_require_the_bearer_token_when_auth_is_on() {
     let (state, _tmp) = make_app_state(better_auth_layer().await, None).await;
     let token = bearer_token(&state).await;
     let state = state
-        .with_mcp_skills(Some(pinned_skills_dir()))
+        .with_mcp_skills(Some(fixture_skills_dir()))
         .await
         .unwrap();
     let addr = serve(state).await;
@@ -887,7 +1001,7 @@ async fn skills_requests_require_the_bearer_token_when_auth_is_on() {
     assert!(
         listed["skills"]
             .as_array()
-            .is_some_and(|s| s.iter().any(|e| e["uri"] == json!(AUTO_CONTEXT_URI))),
+            .is_some_and(|s| s.iter().any(|e| e["uri"] == json!(ALPHA_URI))),
         "{listed}"
     );
     client.cancel().await.unwrap();

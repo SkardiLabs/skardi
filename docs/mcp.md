@@ -200,8 +200,9 @@ skardi-server --mcp-skills-dir /path/to/skardi-skills/skills
 Every subdirectory holding a `SKILL.md` becomes a skill at
 `skill://<path>/SKILL.md`; its frontmatter must satisfy the Agent Skills
 format (the `name` equals the directory name, `description` is 1-1024
-characters, `compatibility` is 1-500), or the skill is skipped with a
-warning. The spec requires each entry's
+characters, `compatibility` is 1-500, and `license`, `allowed-tools` and
+`metadata` carry the types the format gives them), or the skill is skipped
+with a warning. The spec requires each entry's
 `resources` to be complete, so a skill holding any path the server cannot put
 in its manifest is skipped as a whole with a warning, while other skills keep
 loading: an unreadable directory or file, a name that is not UTF-8, or a
@@ -219,9 +220,10 @@ With the flag set, the server:
 - answers `skills/list` (paginated) and `skills/get`, each entry carrying
   the frontmatter verbatim and every file of the skill with its `sha256:`
   digest and byte size;
-- serves each file through `resources/read`, and lists each skill's
-  `SKILL.md` in `resources/list` so hosts without the extension still see
-  them as ordinary resources.
+- serves each file through `resources/read`, and lists every served file in
+  `resources/list` — each skill's `SKILL.md` with its description, and its
+  supporting files — so hosts without the extension still see what the
+  manifest names.
 
 `resources/directory/read` (optional in the spec) is not implemented, so
 `directoryRead` is not declared. Without the flag nothing above is declared
@@ -232,26 +234,23 @@ skills sit behind the same Bearer token as tools.
 
 **Where the skills come from.** The source is the
 [skardi-skills](https://github.com/SkardiLabs/skardi-skills) repository;
-this repository does not keep a copy. The commit the server is tested
-against is the one the `vendor/skardi-skills` git submodule points at:
-
-```bash
-git submodule update --init vendor/skardi-skills   # in a skardi checkout
-git submodule status vendor/skardi-skills          # prints the pinned commit
-skardi-server --mcp-skills-dir vendor/skardi-skills/skills
-```
-
-Outside a skardi checkout, clone skardi-skills and check out that commit:
+this repository does not keep a copy:
 
 ```bash
 git clone https://github.com/SkardiLabs/skardi-skills.git
-git -C skardi-skills checkout <commit from `git submodule status` above>
 skardi-server --mcp-skills-dir skardi-skills/skills
 ```
 
-To serve newer skills, move the submodule to a newer skardi-skills commit
-and run `cargo test -p skardi-server --test mcp_http skills`; the test
-checks every served digest and size against that checkout.
+The `/mcp` tests run against a small fixture committed under
+`crates/server/tests/fixtures/skills`, so `cargo test` needs no checkout and
+no network. To check the real skills — the ones a deployment would serve —
+point the suite at a clone; the test is ignored by default and does the same
+`list`/`get` agreement check:
+
+```bash
+SKARDI_SKILLS_DIR=skardi-skills/skills \
+  cargo test -p skardi-server --test mcp_http skills -- --ignored
+```
 
 ---
 

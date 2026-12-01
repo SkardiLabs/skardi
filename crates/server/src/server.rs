@@ -145,11 +145,12 @@ impl AppState {
         let Some(dir) = dir else {
             return Ok(self);
         };
+        let dir_display = dir.display().to_string();
         let catalog = spawn_blocking(move || SkillCatalog::load(&dir))
             .await
-            .map_err(|e| anyhow::anyhow!("loading MCP skills: {e}"))??;
+            .map_err(|e| anyhow::anyhow!("loading MCP skills from {dir_display}: {e}"))??;
         if catalog.is_empty() {
-            tracing::warn!("--mcp-skills-dir has no valid skills; /mcp serves none");
+            tracing::warn!("--mcp-skills-dir {dir_display} has no valid skills; /mcp serves none");
         }
         self.mcp_skills = Some(Arc::new(catalog));
         Ok(self)
