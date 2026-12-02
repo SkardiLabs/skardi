@@ -1,8 +1,9 @@
 use super::dialect::GovernedPostgresDialect;
+use super::pool_cache::{PoolKey, SharedPools};
 use crate::sources::DataSourceType;
 use crate::sources::hierarchy::{
-    CONNECT_TIMEOUT, HierarchyLevel, SourceLabel, build_catalog, parse_allowed_schemas,
-    retry_with_timeout_budget,
+    CONNECT_TIMEOUT, HierarchyLevel, MAX_RETRIES, SourceLabel, build_catalog,
+    parse_allowed_schemas, retry_with_timeout_budget,
 };
 use crate::sources::providers::sqlx::pg::knn_table_function::{PgKnnEntry, fetch_table_columns};
 use crate::sources::providers::{CountSafeTable, DatasetEntry, DatasetRegistry};
@@ -30,15 +31,22 @@ use datafusion_table_providers::sql::arrow_sql_gen::statement::InsertBuilder;
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
 use datafusion_table_providers::sql::sql_provider_datafusion::SqlTable;
 use futures::{StreamExt, stream};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use url::{Url, form_urlencoded};
+
+/// Read pools shared by every Postgres source in the process with the same
+/// [`PoolKey`]. See [`init_postgres_pools`].
+static READ_POOLS: LazyLock<SharedPools<PostgresConnectionPool>> =
+    LazyLock::new(SharedPools::default);
+/// sqlx (write/introspection) pools, shared the same way as [`READ_POOLS`].
+static SQLX_POOLS: LazyLock<SharedPools<PgPool>> = LazyLock::new(SharedPools::default);
 
 /// Register PostgreSQL tables or a whole database (catalog) into a DataFusion [`SessionContext`].
 ///
@@ -65,10 +73,17 @@ use url::{Url, form_urlencoded};
 /// * `pass_env` - Environment variable name for password (optional)
 ///
 /// PostgreSQL URL query parameters can also set `connection_pool_size` (read
-/// maximum), `write_connection_pool_size` (write/introspection maximum), and
-/// `connection_init_timeout_seconds` (per-attempt construction/introspection
-/// budget). Each is a positive integer. Unset options preserve the pool defaults
-/// and the five-second initialization budget.
+/// maximum), `write_connection_pool_size` (write/introspection maximum),
+/// `write_connection_idle_timeout_seconds` (how long an idle write/introspection
+/// connection is kept, default 60) and `connection_init_timeout_seconds`
+/// (per-attempt construction/introspection budget). Each is a positive integer.
+/// Unset options preserve the pool defaults and the five-second initialization
+/// budget.
+///
+/// Sources share pools: every source in the process with the same connection
+/// target (host, port, database, credentials and URL parameters) and the same
+/// access mode uses one read pool and one write/introspection pool, whatever
+/// the number of tables registered on it.
 pub async fn register_postgres_tables(
     session_ctx: &mut SessionContext,
     name: &str,
@@ -111,26 +126,45 @@ pub async fn register_postgres_tables(
     }
 }
 
-/// Create both connection pools needed for a Postgres source.
+/// Get both connection pools needed for a Postgres source.
 ///
 /// Returns the read pool, write/introspection pool and per-attempt initialization
 /// budget. A pooler may queue initialization behind an active transaction, so its
 /// explicit budget must cover both client construction and later introspection.
+///
+/// Pools are shared per connection target, not built per source: before this,
+/// an engine with fifty tables registered on one database held fifty read pools
+/// and fifty sqlx pools against it. The key holds every resolved connection
+/// parameter (host, port, database, credentials, TLS and session options, pool
+/// sizes) plus the access mode, so only sources whose connections would be
+/// identical share. Neither pool applies per-table session state — the schema is
+/// part of each statement's table reference — so sharing cannot leak one
+/// table's settings into another's queries.
 async fn init_postgres_pools(
     connection_string: &str,
     options: Option<&HashMap<String, String>>,
+    read_write: bool,
     label: SourceLabel<'_>,
-) -> Result<(Arc<PostgresConnectionPool>, PgPool, Option<Duration>)> {
+) -> Result<(Arc<PostgresConnectionPool>, Arc<PgPool>, Option<Duration>)> {
     let settings = PostgresPoolSettings::parse(connection_string)?;
     let init_timeout = settings.init_timeout.unwrap_or(CONNECT_TIMEOUT);
     let mut pool_params = parse_connection_params(connection_string, options)?;
+    let key = pool_key(&pool_params, read_write);
+    // Waiting for another registration that is creating the same pool is
+    // bounded by what creating it ourselves could have taken.
+    let wait = init_timeout * MAX_RETRIES;
     pool_params.remove("write_connection_pool_size");
+    pool_params.remove("write_connection_idle_timeout_seconds");
     pool_params.remove("connection_init_timeout_seconds");
-    let read_pool = Arc::new(
-        retry_with_timeout_budget(label, "read pool creation", init_timeout, || async {
-            PostgresConnectionPool::new(pool_params.clone())
-                .await
-                .map_err(|e| anyhow::anyhow!(e))
+    let mut created_read = false;
+    let read_pool = READ_POOLS
+        .get_or_create(key.clone(), wait, || {
+            created_read = true;
+            retry_with_timeout_budget(label, "read pool creation", init_timeout, || async {
+                PostgresConnectionPool::new(pool_params.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))
+            })
         })
         .await
         .with_context(|| {
@@ -138,24 +172,91 @@ async fn init_postgres_pools(
                 "Failed to create PostgreSQL connection pool for '{}'",
                 label.name
             )
-        })?,
-    );
+        })?;
 
-    // Always build the sqlx pool: needed for schema introspection (handles pgvector and other
+    // Always get the sqlx pool: needed for schema introspection (handles pgvector and other
     // custom types), and reused for writes and KNN registry population when applicable.
     let sqlx_url = build_sqlx_connection_url(connection_string, options)?;
-    let sqlx_pool =
-        retry_with_timeout_budget(label, "sqlx pool creation", init_timeout, || async {
-            settings
-                .sqlx_options()
-                .connect(&sqlx_url)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))
+    let mut created_sqlx = false;
+    let sqlx_pool = SQLX_POOLS
+        .get_or_create(key, wait, || {
+            created_sqlx = true;
+            retry_with_timeout_budget(label, "sqlx pool creation", init_timeout, || async {
+                settings
+                    .sqlx_options()
+                    .connect(&sqlx_url)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))
+            })
         })
         .await
         .with_context(|| format!("Failed to create sqlx PgPool for '{}'", label.name))?;
 
+    // Name the target field by field: never the password or the full DSN.
+    let param = |name: &str| {
+        pool_params
+            .get(name)
+            .map_or("", |value| value.expose_secret())
+    };
+    let mode = if read_write {
+        "read-write"
+    } else {
+        "read-only"
+    };
+    if created_read || created_sqlx {
+        tracing::info!(
+            "{}: created shared PostgreSQL pools (read: {}, sqlx: {}) for host={} port={} database={} user={} mode={}; live pools in process: read={} sqlx={}",
+            label,
+            if created_read { "new" } else { "reused" },
+            if created_sqlx { "new" } else { "reused" },
+            param("host"),
+            param("port"),
+            param("db"),
+            param("user"),
+            mode,
+            READ_POOLS.live_pools(),
+            SQLX_POOLS.live_pools(),
+        );
+    } else {
+        tracing::debug!(
+            "{}: reusing shared PostgreSQL pools for host={} port={} database={} user={} mode={}",
+            label,
+            param("host"),
+            param("port"),
+            param("db"),
+            param("user"),
+            mode,
+        );
+    }
+
     Ok((read_pool, sqlx_pool, settings.init_timeout))
+}
+
+/// Defaults filled in before keying, so that spelling a default out (for
+/// example `:5432`, or `connection_pool_size=10`) does not split a target from
+/// sources that leave it implicit. Each matches what both pools use when the
+/// parameter is absent: PostgreSQL's port, the bb8 and sqlx pool maximum, and
+/// [`DEFAULT_WRITE_IDLE_TIMEOUT`]. The host is not defaulted: the read pool and
+/// the sqlx pool resolve a missing host differently, so it stays as written.
+const POOL_KEY_DEFAULTS: &[(&str, &str)] = &[
+    ("port", "5432"),
+    ("connection_pool_size", "10"),
+    ("write_connection_pool_size", "10"),
+    ("write_connection_idle_timeout_seconds", "60"),
+];
+
+/// The sharing key for a source's pools: every resolved connection parameter,
+/// with defaults made explicit, plus the access mode. The initialization budget
+/// only bounds how long construction may take and does not change what a
+/// connection can do, so it does not split a target.
+fn pool_key(pool_params: &HashMap<String, SecretString>, read_write: bool) -> PoolKey {
+    let mut effective = pool_params.clone();
+    for (name, default) in POOL_KEY_DEFAULTS {
+        effective
+            .entry(name.to_string())
+            .or_insert_with(|| SecretString::new(default.to_string().into_boxed_str()));
+    }
+    PoolKey::new(&effective, &["connection_init_timeout_seconds"], read_write)
 }
 
 /// Build a [`TableProvider`] for one table and optionally register it in the KNN registry.
@@ -164,7 +265,7 @@ async fn init_postgres_pools(
 /// single-table mode, or `"catalog.schema.table"` in catalog mode).
 async fn build_and_register_table(
     read_pool: &Arc<PostgresConnectionPool>,
-    sqlx_pool: &PgPool,
+    sqlx_pool: &Arc<PgPool>,
     schema: &str,
     table_name: &str,
     read_write: bool,
@@ -234,7 +335,7 @@ async fn register_single_postgres_table(
 
     let label = SourceLabel::new(DataSourceType::Postgres, HierarchyLevel::Table, name);
     let (read_pool, sqlx_pool, init_timeout) =
-        init_postgres_pools(connection_string, options, label).await?;
+        init_postgres_pools(connection_string, options, read_write, label).await?;
 
     let table_provider = build_and_register_table(
         &read_pool,
@@ -286,7 +387,7 @@ async fn register_postgres_catalog(
         catalog_name,
     );
     let (read_pool, sqlx_pool, init_timeout) =
-        init_postgres_pools(connection_string, options, label).await?;
+        init_postgres_pools(connection_string, options, read_write, label).await?;
 
     let allowed_schemas = parse_allowed_schemas(options);
     let schema_tables = retry_with_timeout_budget(
@@ -321,7 +422,7 @@ async fn register_postgres_catalog(
         schema_tables,
         |schema, table_name| {
             let read_pool = Arc::clone(&read_pool);
-            let sqlx_pool = sqlx_pool.clone();
+            let sqlx_pool = Arc::clone(&sqlx_pool);
             let catalog_name = catalog_name_owned.clone();
             let knn_registry = knn_registry.clone();
             async move {
@@ -362,7 +463,7 @@ async fn build_postgres_table_provider(
     read_pool: &Arc<PostgresConnectionPool>,
     table_reference: TableReference,
     read_write: bool,
-    sqlx_pool: &PgPool,
+    sqlx_pool: &Arc<PgPool>,
     array_key_budget: Option<usize>,
 ) -> Result<Arc<dyn TableProvider>> {
     let schema_name = table_reference
@@ -436,7 +537,7 @@ async fn build_postgres_table_provider(
 
     Ok(Arc::new(SqlxPostgresTableProvider {
         read_provider,
-        sqlx_pool: sqlx_pool.clone(),
+        sqlx_pool: Arc::clone(sqlx_pool),
         table_reference,
         auto_generated_columns,
     }))
@@ -447,7 +548,7 @@ async fn build_postgres_table_provider(
 /// `entry_name` is the key callers use to look up the entry (e.g. the DataFusion source name
 /// in single-table mode, or `"catalog.schema.table"` in catalog mode).
 async fn register_table_in_knn_registry(
-    pool: &PgPool,
+    pool: &Arc<PgPool>,
     registry: &DatasetRegistry,
     entry_name: &str,
     schema_name: &str,
@@ -470,7 +571,7 @@ async fn register_table_in_knn_registry(
     );
 
     let entry = PgKnnEntry {
-        pool: Arc::new(pool.clone()),
+        pool: Arc::clone(pool),
         qualified_table,
         columns,
         governed_array_key_budget,
@@ -532,8 +633,10 @@ async fn list_postgres_tables_in_catalog(
 struct SqlxPostgresTableProvider {
     /// Read provider from datafusion-table-providers (SqlTable or federated)
     read_provider: Arc<dyn TableProvider>,
-    /// sqlx connection pool for write operations
-    sqlx_pool: PgPool,
+    /// sqlx connection pool for write operations, shared with every source on
+    /// the same target. Held as an `Arc` so the shared-pool cache can see when
+    /// the last user is gone.
+    sqlx_pool: Arc<PgPool>,
     /// Fully qualified table reference (schema.table)
     table_reference: TableReference,
     /// Column names that are auto-generated (SERIAL, IDENTITY, sequences)
@@ -635,7 +738,7 @@ impl TableProvider for SqlxPostgresTableProvider {
         op: InsertOp,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(SqlxPostgresInsertExec::new(
-            self.sqlx_pool.clone(),
+            Arc::clone(&self.sqlx_pool),
             self.table_reference.clone(),
             self.auto_generated_columns.clone(),
             input,
@@ -652,7 +755,7 @@ impl TableProvider for SqlxPostgresTableProvider {
         let where_clause = build_where_clause(&filters)?;
         let sql = format!("DELETE FROM {table}{where_clause}");
         Ok(Arc::new(SqlxPostgresDmlExec::new(
-            self.sqlx_pool.clone(),
+            Arc::clone(&self.sqlx_pool),
             sql,
         )))
     }
@@ -691,7 +794,7 @@ impl TableProvider for SqlxPostgresTableProvider {
         let where_clause = build_where_clause(&filters)?;
         let sql = format!("UPDATE {table} SET {set_clause}{where_clause}");
         Ok(Arc::new(SqlxPostgresDmlExec::new(
-            self.sqlx_pool.clone(),
+            Arc::clone(&self.sqlx_pool),
             sql,
         )))
     }
@@ -702,7 +805,7 @@ impl TableProvider for SqlxPostgresTableProvider {
 /// An `ExecutionPlan` that collects input record batches and executes INSERT
 /// statements via sqlx, excluding auto-generated columns.
 struct SqlxPostgresInsertExec {
-    sqlx_pool: PgPool,
+    sqlx_pool: Arc<PgPool>,
     table_reference: TableReference,
     auto_generated_columns: Vec<String>,
     input: Arc<dyn ExecutionPlan>,
@@ -714,7 +817,7 @@ struct SqlxPostgresInsertExec {
 
 impl SqlxPostgresInsertExec {
     fn new(
-        sqlx_pool: PgPool,
+        sqlx_pool: Arc<PgPool>,
         table_reference: TableReference,
         auto_generated_columns: Vec<String>,
         input: Arc<dyn ExecutionPlan>,
@@ -786,7 +889,7 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
             ));
         }
         Ok(Arc::new(Self::new(
-            self.sqlx_pool.clone(),
+            Arc::clone(&self.sqlx_pool),
             self.table_reference.clone(),
             self.auto_generated_columns.clone(),
             children.into_iter().next().expect("len == 1 checked above"),
@@ -799,7 +902,7 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
         _partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let pool = self.sqlx_pool.clone();
+        let pool = Arc::clone(&self.sqlx_pool);
         let table_ref = self.table_reference.clone();
         let auto_gen_cols = self.auto_generated_columns.clone();
         let op = self.op;
@@ -928,14 +1031,14 @@ fn filter_batch_columns(
 /// A leaf `ExecutionPlan` that executes a pre-built Postgres DML statement
 /// via sqlx and returns a single row `{ count: u64 }` with affected rows.
 struct SqlxPostgresDmlExec {
-    sqlx_pool: PgPool,
+    sqlx_pool: Arc<PgPool>,
     sql: String,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
 impl SqlxPostgresDmlExec {
-    fn new(sqlx_pool: PgPool, sql: String) -> Self {
+    fn new(sqlx_pool: Arc<PgPool>, sql: String) -> Self {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "count",
             DataType::UInt64,
@@ -1001,12 +1104,12 @@ impl ExecutionPlan for SqlxPostgresDmlExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let pool = self.sqlx_pool.clone();
+        let pool = Arc::clone(&self.sqlx_pool);
         let sql = self.sql.clone();
         let schema = Arc::clone(&self.schema);
 
         let future = async move {
-            let result = sqlx::query(&sql).execute(&pool).await.map_err(|e| {
+            let result = sqlx::query(&sql).execute(&*pool).await.map_err(|e| {
                 DataFusionError::Execution(format!("Postgres DML execute error: {e}"))
             })?;
             let rows_affected = result.rows_affected();
@@ -1065,12 +1168,19 @@ fn quote_pg_ident(s: &str) -> String {
 const ENGINE_POOL_PARAMETERS: &[&str] = &[
     "connection_pool_size",
     "write_connection_pool_size",
+    "write_connection_idle_timeout_seconds",
     "connection_init_timeout_seconds",
 ];
+
+/// How long an idle write/introspection connection is kept before it is
+/// closed. Pools are shared per target and keep no minimum, so a quiet engine
+/// holds no connections once this elapses.
+const DEFAULT_WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct PostgresPoolSettings {
     write_max: Option<NonZeroU32>,
+    write_idle_timeout: Option<Duration>,
     init_timeout: Option<Duration>,
 }
 
@@ -1090,6 +1200,9 @@ impl PostgresPoolSettings {
                 .with_context(|| format!("PostgreSQL option '{key}' must be a positive integer"))?;
             match key.as_ref() {
                 "write_connection_pool_size" => settings.write_max = Some(value),
+                "write_connection_idle_timeout_seconds" => {
+                    settings.write_idle_timeout = Some(Duration::from_secs(u64::from(value.get())));
+                }
                 "connection_init_timeout_seconds" => {
                     settings.init_timeout = Some(Duration::from_secs(u64::from(value.get())));
                 }
@@ -1099,8 +1212,14 @@ impl PostgresPoolSettings {
         Ok(settings)
     }
 
+    /// `max_connections`, `acquire_timeout` and `max_lifetime` keep sqlx's
+    /// defaults (10, 30 s, 30 min) unless configured; idle connections are
+    /// reaped after [`DEFAULT_WRITE_IDLE_TIMEOUT`] instead of sqlx's 10 minutes.
     fn sqlx_options(&self) -> PgPoolOptions {
-        let options = PgPoolOptions::new();
+        let options = PgPoolOptions::new().min_connections(0).idle_timeout(
+            self.write_idle_timeout
+                .unwrap_or(DEFAULT_WRITE_IDLE_TIMEOUT),
+        );
         match self.write_max {
             Some(maximum) => options.max_connections(maximum.get()),
             None => options,
@@ -1301,7 +1420,7 @@ mod tests {
     #[test]
     fn test_build_sqlx_connection_url_with_query_params() {
         let url = build_sqlx_connection_url(
-            "postgresql://localhost:5432/mydb?sslmode=require&connection_pool_size=2&write_connection_pool_size=2&connection_init_timeout_seconds=30",
+            "postgresql://localhost:5432/mydb?sslmode=require&connection_pool_size=2&write_connection_pool_size=2&write_connection_idle_timeout_seconds=15&connection_init_timeout_seconds=30",
             None,
         )
         .unwrap();
@@ -1313,12 +1432,40 @@ mod tests {
         let defaults = PostgresPoolSettings::parse("postgres://localhost/db").unwrap();
         assert_eq!(defaults.sqlx_options().get_max_connections(), 10);
         assert_eq!(defaults.sqlx_options().get_min_connections(), 0);
+        assert_eq!(
+            defaults.sqlx_options().get_idle_timeout(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            defaults.sqlx_options().get_acquire_timeout(),
+            Duration::from_secs(30)
+        );
+        // The pool key fills in these defaults; they must match the pools'.
+        let key_default = |name: &str| {
+            POOL_KEY_DEFAULTS
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.parse::<u64>().unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            key_default("write_connection_pool_size"),
+            u64::from(defaults.sqlx_options().get_max_connections())
+        );
+        assert_eq!(
+            key_default("write_connection_idle_timeout_seconds"),
+            DEFAULT_WRITE_IDLE_TIMEOUT.as_secs()
+        );
         assert_eq!(defaults.init_timeout, None);
         let configured = PostgresPoolSettings::parse(
-            "postgres://localhost/db?connection_pool_size=2&write_connection_pool_size=2&connection_init_timeout_seconds=30",
+            "postgres://localhost/db?connection_pool_size=2&write_connection_pool_size=2&write_connection_idle_timeout_seconds=15&connection_init_timeout_seconds=30",
         )
         .unwrap();
         assert_eq!(configured.sqlx_options().get_max_connections(), 2);
+        assert_eq!(
+            configured.sqlx_options().get_idle_timeout(),
+            Some(Duration::from_secs(15))
+        );
         assert_eq!(configured.init_timeout, Some(Duration::from_secs(30)));
         for key in ENGINE_POOL_PARAMETERS {
             for invalid in ["0", "-1", "not-an-integer", "4294967296"] {
@@ -1328,6 +1475,145 @@ mod tests {
                     "invalid {key} must fail before opening a database connection"
                 );
             }
+        }
+    }
+
+    // ─── pool sharing key ───────────────────────────────────────────────
+
+    /// The key `init_postgres_pools` would use for this registration.
+    fn key_for(dsn: &str, options: &[(&str, &str)], read_write: bool) -> PoolKey {
+        let options: HashMap<String, String> = options
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        pool_key(
+            &parse_connection_params(dsn, Some(&options)).unwrap(),
+            read_write,
+        )
+    }
+
+    /// Every table registered on one database with one credential maps to one
+    /// key, so all of them get the same pools; anything that changes what a
+    /// connection can do maps to a different key.
+    #[test]
+    fn pool_key_is_per_connection_target_not_per_table() {
+        unsafe {
+            std::env::set_var("TEST_POOL_KEY_USER_A", "reader");
+            std::env::set_var("TEST_POOL_KEY_USER_B", "writer");
+            std::env::set_var("TEST_POOL_KEY_PASS_A", "secret-a");
+            std::env::set_var("TEST_POOL_KEY_PASS_B", "secret-b");
+        }
+        let dsn = "postgresql://db.internal:5432/app?sslmode=require";
+        let creds = [
+            ("user_env", "TEST_POOL_KEY_USER_A"),
+            ("pass_env", "TEST_POOL_KEY_PASS_A"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut options = creds.to_vec();
+            options.extend_from_slice(extra);
+            options
+        };
+        let base = key_for(dsn, &with(&[("table", "okf_documents")]), false);
+
+        for same in [
+            key_for(dsn, &with(&[("table", "okf_chunks")]), false),
+            key_for(
+                dsn,
+                &with(&[("table", "items"), ("schema", "tenant_7")]),
+                false,
+            ),
+            key_for(
+                dsn,
+                &with(&[("table", "items"), ("governed_array_key_budget", "64")]),
+                false,
+            ),
+            key_for(
+                "postgresql://db.internal:5432/app?sslmode=require&connection_init_timeout_seconds=30",
+                &with(&[("table", "okf_documents")]),
+                false,
+            ),
+            // Defaults spelled out are the same target as defaults left implicit.
+            key_for(
+                "postgresql://db.internal/app?sslmode=require&connection_pool_size=10&write_connection_pool_size=10&write_connection_idle_timeout_seconds=60",
+                &with(&[("table", "okf_documents")]),
+                false,
+            ),
+        ] {
+            assert!(same == base, "tables on one target must share pools");
+        }
+
+        let user_b = [
+            ("user_env", "TEST_POOL_KEY_USER_B"),
+            ("pass_env", "TEST_POOL_KEY_PASS_A"),
+            ("table", "okf_documents"),
+        ];
+        let pass_b = [
+            ("user_env", "TEST_POOL_KEY_USER_A"),
+            ("pass_env", "TEST_POOL_KEY_PASS_B"),
+            ("table", "okf_documents"),
+        ];
+        let table = with(&[("table", "okf_documents")]);
+        for (what, other) in [
+            ("user", key_for(dsn, &user_b, false)),
+            ("password", key_for(dsn, &pass_b, false)),
+            (
+                "database",
+                key_for(
+                    "postgresql://db.internal:5432/other?sslmode=require",
+                    &table,
+                    false,
+                ),
+            ),
+            (
+                "host",
+                key_for(
+                    "postgresql://db2.internal:5432/app?sslmode=require",
+                    &table,
+                    false,
+                ),
+            ),
+            (
+                "port",
+                key_for(
+                    "postgresql://db.internal:6432/app?sslmode=require",
+                    &table,
+                    false,
+                ),
+            ),
+            (
+                "TLS mode",
+                key_for(
+                    "postgresql://db.internal:5432/app?sslmode=disable",
+                    &table,
+                    false,
+                ),
+            ),
+            (
+                "session option",
+                key_for(
+                    "postgresql://db.internal:5432/app?sslmode=require&application_name=etl",
+                    &table,
+                    false,
+                ),
+            ),
+            (
+                "pool size",
+                key_for(
+                    "postgresql://db.internal:5432/app?sslmode=require&connection_pool_size=2",
+                    &table,
+                    false,
+                ),
+            ),
+            ("access mode", key_for(dsn, &table, true)),
+        ] {
+            assert!(other != base, "a different {what} must not share pools");
+        }
+
+        unsafe {
+            std::env::remove_var("TEST_POOL_KEY_USER_A");
+            std::env::remove_var("TEST_POOL_KEY_USER_B");
+            std::env::remove_var("TEST_POOL_KEY_PASS_A");
+            std::env::remove_var("TEST_POOL_KEY_PASS_B");
         }
     }
 
@@ -2315,8 +2601,13 @@ mod tests {
         let table = TableReference::partial("public", "acl_array_probe");
         assert!(build_insert_sql(&table, &good).is_ok());
         let input = MemorySourceConfig::try_new_exec(&[vec![good, bad]], schema, None).unwrap();
-        let writer =
-            SqlxPostgresInsertExec::new(pool.clone(), table, vec![], input, InsertOp::Append);
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool.clone()),
+            table,
+            vec![],
+            input,
+            InsertOp::Append,
+        );
         let error = collect(Arc::new(writer), ctx.task_ctx()).await.unwrap_err();
         assert!(
             error
@@ -2338,6 +2629,196 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    /// The last statement of every backend the server holds for one
+    /// `application_name`.
+    async fn backends_for(admin: &PgPool, application_name: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT coalesce(query, '') FROM pg_stat_activity WHERE application_name = $1",
+        )
+        .bind(application_name)
+        .fetch_all(admin)
+        .await
+        .expect("list backends")
+    }
+
+    /// Poll until the backends satisfy `done`, or give up after a few seconds
+    /// and return the last listing: a closed client socket takes a moment to
+    /// leave `pg_stat_activity`.
+    async fn settled_backends(
+        admin: &PgPool,
+        application_name: &str,
+        done: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let mut backends = backends_for(admin, application_name).await;
+        for _ in 0..50 {
+            if done(&backends) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            backends = backends_for(admin, application_name).await;
+        }
+        backends
+    }
+
+    /// Twenty tables on one database with one credential, plus a catalog source
+    /// on the same target, share one read pool and one write pool, and dropping
+    /// every source closes them.
+    ///
+    /// Asserted two ways. The cache must hold exactly one live pool of each
+    /// kind for the target. On the server, every backend must fit within those
+    /// two pools' configured maxima (2 + 2 here); twenty pools per kind would
+    /// leave at least forty. The exact count within a pool is not fixed: sqlx
+    /// hands a released connection back to its pool from a spawned task, so a
+    /// statement issued straight after another (registration runs two or three
+    /// introspection queries per table) can find the idle queue still empty and
+    /// open a second connection. That is the likely source of the third backend
+    /// CI measured with default pool sizes (3, stable for five seconds); the
+    /// failure message lists each backend's last statement to tell them apart.
+    #[tokio::test]
+    #[ignore]
+    async fn twenty_tables_on_one_database_share_one_pool_pair() {
+        const TABLES: usize = 20;
+        const READ_MAX: usize = 2;
+        const WRITE_MAX: usize = 2;
+        let (user, password) = (
+            std::env::var("PG_USER").expect("PG_USER"),
+            std::env::var("PG_PASSWORD").expect("PG_PASSWORD"),
+        );
+        let admin = PgPool::connect(&format!(
+            "postgres://{user}:{password}@127.0.0.1:5432/mydb?sslmode=disable"
+        ))
+        .await
+        .expect("CI PostgreSQL service");
+        for i in 0..TABLES {
+            sqlx::raw_sql(&format!(
+                "CREATE TABLE IF NOT EXISTS public.pool_share_probe_{i} (id BIGINT)"
+            ))
+            .execute(&admin)
+            .await
+            .expect("create probe table");
+        }
+        // Unique per run, and part of the pool key, so only this test's pools
+        // and backends are counted.
+        let application_name = format!("skardi_pool_share_{}", std::process::id());
+        // A schema of its own, so the catalog source lists only its tables.
+        let catalog_schema = format!("pool_share_catalog_{}", std::process::id());
+        sqlx::raw_sql(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {catalog_schema};
+             CREATE TABLE IF NOT EXISTS {catalog_schema}.first (id BIGINT);
+             CREATE TABLE IF NOT EXISTS {catalog_schema}.second (id BIGINT);"
+        ))
+        .execute(&admin)
+        .await
+        .expect("create catalog probe schema");
+        let ours = |key: &PoolKey| key.param("application_name") == Some(application_name.as_str());
+        assert!(backends_for(&admin, &application_name).await.is_empty());
+
+        let dsn = format!(
+            "postgresql://127.0.0.1:5432/mydb?sslmode=disable&application_name={application_name}\
+             &connection_pool_size={READ_MAX}&write_connection_pool_size={WRITE_MAX}"
+        );
+        let mut ctx = SessionContext::new();
+        for i in 0..TABLES {
+            let options = HashMap::from([
+                ("table".to_string(), format!("pool_share_probe_{i}")),
+                ("user_env".to_string(), "PG_USER".to_string()),
+                ("pass_env".to_string(), "PG_PASSWORD".to_string()),
+            ]);
+            register_postgres_tables(
+                &mut ctx,
+                &format!("probe_{i}"),
+                &dsn,
+                Some(&options),
+                true,
+                None,
+                HierarchyLevel::Table,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("register probe_{i}: {e}"));
+        }
+        // The mixed case: a catalog source on the same target as the table
+        // sources goes through the same pools.
+        let catalog_options = HashMap::from([
+            ("allowed_schemas".to_string(), catalog_schema.clone()),
+            ("user_env".to_string(), "PG_USER".to_string()),
+            ("pass_env".to_string(), "PG_PASSWORD".to_string()),
+        ]);
+        register_postgres_tables(
+            &mut ctx,
+            "probe_catalog",
+            &dsn,
+            Some(&catalog_options),
+            true,
+            None,
+            HierarchyLevel::Catalog,
+        )
+        .await
+        .expect("register catalog source");
+        for i in 0..TABLES {
+            query_all(&ctx, &format!("SELECT count(*) FROM probe_{i}")).await;
+        }
+        query_all(
+            &ctx,
+            &format!("SELECT count(*) FROM probe_catalog.{catalog_schema}.first"),
+        )
+        .await;
+
+        assert_eq!(
+            (
+                READ_POOLS.live_pools_where(ours),
+                SQLX_POOLS.live_pools_where(ours)
+            ),
+            (1, 1),
+            "{TABLES} table sources and a catalog source on one target must share one \
+             read and one sqlx pool"
+        );
+        // Wait out the read pool's throwaway connection-test backend.
+        let held = settled_backends(&admin, &application_name, |b| {
+            b.len() <= READ_MAX + WRITE_MAX
+        })
+        .await;
+        // Only the total is asserted: each pool's own maximum bounds its share.
+        // The breakdown in the message tells the pools apart (introspection runs
+        // on the sqlx pool, table scans on the read pool).
+        let introspection = held
+            .iter()
+            .filter(|query| query.contains("information_schema"))
+            .count();
+        assert!(
+            !held.is_empty() && held.len() <= READ_MAX + WRITE_MAX,
+            "{TABLES} tables on one target must fit in one read pool (max {READ_MAX}) and \
+             one sqlx pool (max {WRITE_MAX}); found {} backends, {introspection} last \
+             running introspection: {held:?}",
+            held.len()
+        );
+
+        drop(ctx);
+        assert_eq!(
+            (
+                READ_POOLS.live_pools_where(ours),
+                SQLX_POOLS.live_pools_where(ours)
+            ),
+            (0, 0),
+            "the cache must not keep the pools alive"
+        );
+        let left = settled_backends(&admin, &application_name, |b| b.is_empty()).await;
+        assert!(
+            left.is_empty(),
+            "dropping every source must close the shared pools: {left:?}"
+        );
+
+        for i in 0..TABLES {
+            sqlx::raw_sql(&format!("DROP TABLE public.pool_share_probe_{i}"))
+                .execute(&admin)
+                .await
+                .expect("drop probe table");
+        }
+        sqlx::raw_sql(&format!("DROP SCHEMA {catalog_schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .expect("drop catalog probe schema");
     }
 
     // ─── Scan tests (integration) ───────────────────────────────────────
@@ -3038,9 +3519,11 @@ mod tests {
     fn rw_provider_over(probe: Arc<PushdownProbe>) -> SqlxPostgresTableProvider {
         SqlxPostgresTableProvider {
             read_provider: probe,
-            sqlx_pool: PgPoolOptions::new()
-                .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-                .expect("lazy pool"),
+            sqlx_pool: Arc::new(
+                PgPoolOptions::new()
+                    .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+                    .expect("lazy pool"),
+            ),
             table_reference: TableReference::bare("docs"),
             auto_generated_columns: Vec::new(),
         }
