@@ -35,6 +35,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::any::Any;
 use std::collections::HashMap;
+use std::env;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
@@ -945,27 +946,32 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
                     // Project out auto-generated columns
                     let filtered_batch = filter_batch_columns(&batch, &auto_gen_cols)?;
                     total_rows += filtered_batch.num_rows() as u64;
-                    let insert_sql = build_insert_sql(&table_ref, &filtered_batch)?;
-                    pending_bytes += insert_sql.len();
-                    pending.push(insert_sql);
-                    if pending_bytes >= bound {
-                        if tx.is_none() {
-                            // Once per insert. Extracted text can outgrow its
-                            // source (an xlsx or docx is a ZIP), so even a
-                            // document chunk can get here.
-                            tracing::warn!(
-                                table = %table_ref,
-                                bound,
-                                held_bytes = pending_bytes,
-                                "postgres insert: its statements passed the buffer bound before \
-                                 its input ended; the transaction is open while the rest is read \
-                                 (raise {INSERT_BUFFER_BYTES_ENV} to keep it closed)"
-                            );
-                            tx = Some(begin_insert(&pool, &table_ref, op).await?);
+                    // Rendered in slices of rows, so one large batch never
+                    // becomes one statement far past the bound.
+                    for (offset, len) in row_slices(filtered_batch.num_rows()) {
+                        let insert_sql =
+                            build_insert_sql(&table_ref, &filtered_batch.slice(offset, len))?;
+                        pending_bytes += insert_sql.len();
+                        pending.push(insert_sql);
+                        if pending_bytes >= bound {
+                            if tx.is_none() {
+                                // Once per insert. Extracted text can outgrow its
+                                // source (an xlsx or docx is a ZIP), so even a
+                                // document chunk can get here.
+                                tracing::warn!(
+                                    table = %table_ref,
+                                    bound,
+                                    held_bytes = pending_bytes,
+                                    "postgres insert: its statements passed the buffer bound before \
+                                     its input ended; the transaction is open while the rest is read \
+                                     (raise {INSERT_BUFFER_BYTES_ENV} to keep it closed)"
+                                );
+                                tx = Some(begin_insert(&pool, &table_ref, op).await?);
+                            }
+                            let open = tx.as_mut().expect("the transaction was begun above");
+                            send_inserts(open, &mut pending).await?;
+                            pending_bytes = 0;
                         }
-                        let open = tx.as_mut().expect("the transaction was begun above");
-                        send_inserts(open, &mut pending).await?;
-                        pending_bytes = 0;
                     }
                 }
             }
@@ -1005,9 +1011,8 @@ pub const DEFAULT_INSERT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// insert logs on crossing it shows up.
 pub const INSERT_BUFFER_BYTES_ENV: &str = "SKARDI_POSTGRES_INSERT_BUFFER_BYTES";
 
-static INSERT_BUFFER_BYTES: LazyLock<usize> = LazyLock::new(|| {
-    insert_buffer_bytes_from(std::env::var(INSERT_BUFFER_BYTES_ENV).ok().as_deref())
-});
+static INSERT_BUFFER_BYTES: LazyLock<usize> =
+    LazyLock::new(|| insert_buffer_bytes_from(env::var(INSERT_BUFFER_BYTES_ENV).ok().as_deref()));
 
 /// The bound from the setting's raw value: a positive byte count, or the
 /// default (with a warning naming the bad value).
@@ -1033,6 +1038,20 @@ fn insert_buffer_bytes() -> usize {
     } else {
         *INSERT_BUFFER_BYTES
     }
+}
+
+/// The most rows one INSERT statement carries: a batch is rendered in slices
+/// of this many rows, so its statements stay near the buffer bound's scale
+/// even when the batch itself is far larger. One row larger than the bound
+/// is still one statement.
+const INSERT_SLICE_ROWS: usize = 1024;
+
+/// `(offset, len)` of each slice of `rows` rows, at most [`INSERT_SLICE_ROWS`]
+/// long.
+fn row_slices(rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..rows)
+        .step_by(INSERT_SLICE_ROWS)
+        .map(move |offset| (offset, INSERT_SLICE_ROWS.min(rows - offset)))
 }
 
 /// Send and drop the pending statements inside `tx`.
@@ -3915,6 +3934,17 @@ mod tests {
             waited.map(|item| item.map(|r| r.map(|b| b.num_rows())))
         );
         assert_eq!(pool.size(), 0, "no connection while the input is pending");
+    }
+
+    /// A batch is rendered in slices of at most `INSERT_SLICE_ROWS` rows.
+    #[test]
+    fn a_batch_is_rendered_in_bounded_slices() {
+        assert_eq!(row_slices(0).count(), 0);
+        assert_eq!(row_slices(1).collect::<Vec<_>>(), vec![(0, 1)]);
+        assert_eq!(
+            row_slices(2500).collect::<Vec<_>>(),
+            vec![(0, 1024), (1024, 1024), (2048, 452)]
+        );
     }
 
     /// The setting: a positive byte count, else the default.

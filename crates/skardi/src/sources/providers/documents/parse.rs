@@ -8,6 +8,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::pending;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -971,7 +972,7 @@ fn scan_each(
         let abandoned = async {
             match consumer {
                 Some(consumer) => consumer.closed().await,
-                None => std::future::pending::<()>().await,
+                None => pending::<()>().await,
             }
         };
         tokio::select! {
