@@ -47,7 +47,8 @@ use crate::sources::providers::{DatasetEntry, DatasetRegistry};
 /// Entry stored in the registry for each registered Postgres table.
 #[derive(Clone, Debug)]
 pub struct PgKnnEntry {
-    /// Connection pool for this table.
+    /// Connection pool for this table, shared with every table on the same
+    /// connection target.
     pub pool: Arc<PgPool>,
     /// Fully-qualified table identifier for SQL (e.g. `"public"."modeldata"`).
     pub qualified_table: String,

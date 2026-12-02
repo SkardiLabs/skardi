@@ -4,6 +4,7 @@ pub mod fts_table_function;
 pub mod fts_udfs;
 pub mod knn_exec;
 pub mod knn_table_function;
+mod pool_cache;
 pub mod postgres;
 pub mod utils;
 

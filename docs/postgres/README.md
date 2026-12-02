@@ -96,26 +96,37 @@ there is no default count or limit on the caller's readable keys.
 
 ## Connection pools and initialization
 
-Each PostgreSQL source uses a read pool and a separate pool for writes and
-schema introspection. Catalog registration shares those pools across its tables.
-Set their ceilings and initialization budget in the connection URL:
+Postgres sources use a read pool and a separate pool for writes and schema
+introspection. Pools are shared per connection target, not per source: every
+source in one engine process with the same host, port, database, credentials,
+connection URL parameters (TLS, `application_name`, pool settings, ...) and
+access mode uses the same two pools, however many tables are registered on it.
+An engine with 50 single-table sources on one database therefore holds at most
+`connection_pool_size + write_connection_pool_size` connections to it, not 50
+times that. A pool closes when the last source using it is removed. Set the
+ceilings, idle timeout and initialization budget in the connection URL:
 
 ```yaml
-connection_string: "postgres://localhost:5432/mydb?connection_pool_size=2&write_connection_pool_size=2&connection_init_timeout_seconds=30"
+connection_string: "postgres://localhost:5432/mydb?connection_pool_size=2&write_connection_pool_size=2&write_connection_idle_timeout_seconds=60&connection_init_timeout_seconds=30"
 ```
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `connection_pool_size` | 10 | Maximum read connections |
 | `write_connection_pool_size` | 10 | Maximum write and introspection connections |
+| `write_connection_idle_timeout_seconds` | 60 | How long an idle write or introspection connection is kept open, in seconds |
 | `connection_init_timeout_seconds` | 5 | Per-attempt pool construction and catalog introspection budget, in seconds |
 
 All values must be positive integers. These are ceilings, not numbers of
-connections opened eagerly. A configured initialization budget also bounds
-per-table introspection; each initialization operation retains the existing
-three-attempt retry policy. It does not change query execution, statement or
-pool acquisition timeouts. PostgreSQL and PgBouncer backend connection limits
-remain independent of these client pools.
+connections opened eagerly; neither pool keeps a minimum of idle connections.
+Idle read connections are closed after 10 minutes (the read pool's fixed
+default). Sources that differ in any pool parameter get separate pools, so give
+sources on one database the same values to let them share. A configured
+initialization budget also bounds per-table introspection; each initialization
+operation retains the existing three-attempt retry policy. It does not change
+query execution, statement or pool acquisition timeouts, and it does not split
+pools. PostgreSQL and PgBouncer backend connection limits remain independent of
+these client pools.
 
 ## Running the Example
 
