@@ -6,12 +6,21 @@
 //! consumes the source's output through SQL, not this module.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+#[cfg(test)]
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use liteparse::config::ImageMode as LpImageMode;
 use liteparse::types::PdfInput;
 use liteparse::{LiteParse, LiteParseConfig, OutputFormat};
+use tokio::sync::mpsc;
 
 use crate::sources::providers::blob::{BlobEntry, BlobStore, ListOptions, Loc, ReadOptions};
 
@@ -330,8 +339,8 @@ fn loc_is_under(entry: &Loc, base: &Loc) -> bool {
     }
 }
 
-/// The header every OCR request for a file carries: the file's
-/// [`doc_id_for`] (a hex digest, so always a valid header value). An OCR
+/// The header every OCR request for a file carries: the file's `doc_id`
+/// (blake3 hex of its relative path, so always a valid header value). An OCR
 /// service can then account its work per file, for example to bound the
 /// pages or time one file may take.
 pub const OCR_DOCUMENT_HEADER: &str = "X-Skardi-Document";
@@ -640,7 +649,7 @@ pub fn parse_source(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> 
     // liteparse's parse APIs are async (PDFium FFI + optional OCR), so the
     // scan loop owns its own current-thread runtime and must run on a thread
     // that is not inside one: a dedicated OS thread.
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         scope
             .spawn(move || -> Result<Vec<ParsedPage>> {
                 let mut rows = Vec::new();
@@ -648,6 +657,7 @@ pub fn parse_source(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> 
                     &root,
                     &opts,
                     &ScanHooks::default(),
+                    &|| ScanControl::Go,
                     &mut |mut file_rows| {
                         rows.append(&mut file_rows);
                         FileSink::Continue
@@ -656,7 +666,7 @@ pub fn parse_source(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> 
                 Ok(rows)
             })
             .join()
-            .map_err(|_| anyhow::anyhow!("documents parse thread panicked"))?
+            .map_err(|_| anyhow!("documents parse thread panicked"))?
     })
 }
 
@@ -676,11 +686,22 @@ pub type FileRowsResult = Result<Vec<ParsedPage>>;
 /// at once. When the receiver is dropped the parse thread stops before the
 /// next file: a file already being parsed (OCR included) runs to its end,
 /// nothing after it is fetched or parsed.
-pub fn parse_source_stream(
-    root: &str,
-    opts: &ParseOptions,
-) -> tokio::sync::mpsc::Receiver<FileRowsResult> {
-    spawn_parse_thread(root, opts, ScanHooks::default())
+///
+/// ```no_run
+/// use skardi::sources::providers::documents::{ParseOptions, parse_source_stream};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let mut files = parse_source_stream("/data/scans", &ParseOptions::default());
+/// while let Some(file) = files.recv().await {
+///     for page in file? {
+///         println!("{} page {}: {} chars", page.path, page.page, page.markdown.len());
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_source_stream(root: &str, opts: &ParseOptions) -> mpsc::Receiver<FileRowsResult> {
+    spawn_parse_thread(root, opts, ScanHooks::default()).files
 }
 
 /// Test-only instrumentation of the scan loop; zero-sized in normal builds.
@@ -688,24 +709,36 @@ pub fn parse_source_stream(
 pub(super) struct ScanHooks {
     /// Sleep this long before parsing each file, standing in for a slow parse.
     #[cfg(test)]
-    pub(super) per_file_delay: Option<std::time::Duration>,
+    pub(super) per_file_delay: Option<Duration>,
     /// Incremented when the loop starts fetching a file.
     #[cfg(test)]
-    pub(super) files_started: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    pub(super) files_started: Option<Arc<AtomicUsize>>,
     /// Panic when the loop starts a file, standing in for a parser crash.
     #[cfg(test)]
     pub(super) panic_on_file: bool,
+    /// Fail the end-of-scan checks, standing in for a scan-wide verdict
+    /// such as every image write failing.
+    #[cfg(test)]
+    pub(super) fail_at_end: bool,
 }
 
 impl ScanHooks {
+    fn end_of_scan(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_at_end {
+            anyhow::bail!("documents scan hook: end-of-scan verdict");
+        }
+        Ok(())
+    }
+
     fn file_started(&self) {
         #[cfg(test)]
         {
             if let Some(counter) = &self.files_started {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                counter.fetch_add(1, Ordering::SeqCst);
             }
             if let Some(delay) = self.per_file_delay {
-                std::thread::sleep(delay);
+                thread::sleep(delay);
             }
             if self.panic_on_file {
                 panic!("documents scan hook: parser crash");
@@ -722,21 +755,46 @@ pub(super) enum FileSink {
     Stop,
 }
 
-pub(super) fn spawn_parse_thread(
-    root: &str,
-    opts: &ParseOptions,
-    hooks: ScanHooks,
-) -> tokio::sync::mpsc::Receiver<FileRowsResult> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<FileRowsResult>(1);
+/// What the scan loop is told before each file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanControl {
+    Go,
+    /// Parse no more files, but still run the end-of-scan checks: the
+    /// consumer has what it needs (a `LIMIT`) and waits for the verdict.
+    Finish,
+    /// The consumer is gone: stop at once, nobody reads the verdict.
+    Abandon,
+}
+
+/// A running parse: its files, and the switch that ends it after the file in
+/// hand while keeping its end-of-scan verdict.
+pub(super) struct ParseStream {
+    pub(super) files: mpsc::Receiver<FileRowsResult>,
+    pub(super) finish: Arc<AtomicBool>,
+}
+
+pub(super) fn spawn_parse_thread(root: &str, opts: &ParseOptions, hooks: ScanHooks) -> ParseStream {
+    let (tx, rx) = mpsc::channel::<FileRowsResult>(1);
+    let finish = Arc::new(AtomicBool::new(false));
     let root = root.to_string();
     let opts = opts.clone();
     let thread_tx = tx.clone();
-    let spawned = std::thread::Builder::new()
+    let thread_finish = Arc::clone(&finish);
+    let spawned = thread::Builder::new()
         .name("documents-parse".to_string())
         .spawn(move || {
             let tx = thread_tx;
-            let body = std::panic::AssertUnwindSafe(|| {
-                parse_source_blocking(&root, &opts, &hooks, &mut |file_rows| {
+            let control = || {
+                if tx.is_closed() {
+                    ScanControl::Abandon
+                } else if thread_finish.load(Ordering::SeqCst) {
+                    ScanControl::Finish
+                } else {
+                    ScanControl::Go
+                }
+            };
+            let body = AssertUnwindSafe(|| {
+                parse_source_blocking(&root, &opts, &hooks, &control, &mut |file_rows| {
                     // `blocking_send` fails only when the receiver is gone.
                     match tx.blocking_send(Ok(file_rows)) {
                         Ok(()) => FileSink::Continue,
@@ -744,21 +802,21 @@ pub(super) fn spawn_parse_thread(
                     }
                 })
             });
-            let outcome = match std::panic::catch_unwind(body) {
+            let outcome = match catch_unwind(body) {
                 Ok(Ok(())) => return,
                 Ok(Err(e)) => e,
-                Err(_) => anyhow::anyhow!("documents parse thread panicked"),
+                Err(_) => anyhow!("documents parse thread panicked"),
             };
             // The receiver may already be gone; then nobody needs the error.
             let _ = tx.blocking_send(Err(outcome));
         });
     if let Err(e) = spawned {
         // The channel is empty here, so `try_send` cannot be refused for space.
-        let _ = tx.try_send(Err(anyhow::anyhow!(
+        let _ = tx.try_send(Err(anyhow!(
             "documents: failed to start the parse thread: {e}"
         )));
     }
-    rx
+    ParseStream { files: rx, finish }
 }
 
 /// The actual blocking parse loop, run on a thread that owns a tokio runtime.
@@ -770,6 +828,7 @@ fn parse_source_blocking(
     root: &str,
     opts: &ParseOptions,
     hooks: &ScanHooks,
+    control: &dyn Fn() -> ScanControl,
     sink: &mut dyn FnMut(Vec<ParsedPage>) -> FileSink,
 ) -> Result<()> {
     let (read_store, prefix_loc) = BlobStore::resolve(root)
@@ -791,6 +850,7 @@ fn parse_source_blocking(
         image_base.as_ref(),
         opts,
         hooks,
+        control,
         sink,
     )
 }
@@ -813,6 +873,7 @@ fn scan_blocking(
         image_base,
         opts,
         &ScanHooks::default(),
+        &|| ScanControl::Go,
         &mut |mut file_rows| {
             rows.append(&mut file_rows);
             FileSink::Continue
@@ -827,9 +888,11 @@ fn scan_blocking(
 /// runtime, so it must be called from a thread that is not inside one (the
 /// dedicated parse thread).
 ///
-/// Stops before the next file when `sink` answers [`FileSink::Stop`]; a scan
-/// stopped that way returns `Ok` without the end-of-scan checks, because its
-/// consumer is gone.
+/// Before each file it asks `control`: [`ScanControl::Abandon`] (or a
+/// [`FileSink::Stop`] answer to a send) returns `Ok` without the end-of-scan
+/// checks, because the consumer is gone; [`ScanControl::Finish`] parses no
+/// more files but still runs the checks over the files parsed, because the
+/// consumer waits for the verdict.
 fn scan_each(
     read_store: &BlobStore,
     prefix_loc: &Loc,
@@ -837,6 +900,7 @@ fn scan_each(
     image_base: Option<&Loc>,
     opts: &ParseOptions,
     hooks: &ScanHooks,
+    control: &dyn Fn() -> ScanControl,
     sink: &mut dyn FnMut(Vec<ParsedPage>) -> FileSink,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -855,6 +919,13 @@ fn scan_each(
         ..
     } in entries
     {
+        // Checked before every file, so a consumer that left or has enough
+        // stops the scan here even when the files before yielded no rows.
+        match control() {
+            ScanControl::Go => {}
+            ScanControl::Finish => break,
+            ScanControl::Abandon => return Ok(()),
+        }
         hooks.file_started();
         let bytes = match runtime.block_on(read_store.get(&loc, ReadOptions::follow())) {
             Ok(b) => b,
@@ -897,6 +968,8 @@ fn scan_each(
             }
         }
     }
+
+    hooks.end_of_scan()?;
 
     // Wholesale-failure guard: a non-empty listing where *every* object failed to
     // fetch/parse (e.g. credentials expired after listing) is a hard error, not a

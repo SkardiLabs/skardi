@@ -5,7 +5,10 @@
 
 use std::any::Any;
 use std::fmt::{self, Formatter};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
+
+use anyhow::Error as AnyError;
 
 use arrow::array::{ArrayRef, Int32Array, RecordBatch, RecordBatchOptions, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -22,7 +25,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::Expr;
 
-use super::parse::{FileRowsResult, ParseOptions, ParsedPage, ScanHooks, spawn_parse_thread};
+use super::parse::{ParseOptions, ParseStream, ParsedPage, ScanHooks, spawn_parse_thread};
 
 /// The fixed row schema produced by every `documents` source (spec §2).
 static DOCUMENTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
@@ -118,65 +121,84 @@ struct DocumentsScanExec {
 /// plan that is executed but never polled parses nothing.
 enum ScanState {
     NotStarted,
-    Running(tokio::sync::mpsc::Receiver<FileRowsResult>),
+    Running(ParseStream),
+    /// `LIMIT` is reached: the parse was told to finish after the file in
+    /// hand. Its remaining rows are dropped, but its end-of-scan verdict
+    /// (an error such as every image write failing) still ends the query.
+    Draining(ParseStream),
+    Done,
 }
 
 impl DocumentsScanExec {
     /// The scan as a stream of one batch per parsed file.
     ///
     /// Dropping the stream drops the receiver, which tells the parse thread to
-    /// stop before its next file. `limit` is applied across files, and the
-    /// stream ends (stopping the thread the same way) once it is reached.
+    /// stop before its next file. `limit` is applied across files; once it is
+    /// reached the parse is told to finish, and the stream waits for its
+    /// verdict before it ends.
     fn scan_stream(&self) -> SendableRecordBatchStream {
         let root = self.root.clone();
         let opts = self.opts.clone();
         let hooks = self.hooks.clone();
         let schema = self.projected_schema.clone();
         let projection = self.projection.clone();
-        let remaining = self.limit;
+        let initial = if self.limit == Some(0) {
+            ScanState::Done
+        } else {
+            ScanState::NotStarted
+        };
 
-        let batches = futures::stream::unfold(
-            (ScanState::NotStarted, remaining),
-            move |(state, remaining)| {
-                let root = root.clone();
-                let opts = opts.clone();
-                let hooks = hooks.clone();
-                let schema = schema.clone();
-                let projection = projection.clone();
-                async move {
-                    if remaining == Some(0) {
+        let batches = futures::stream::unfold((initial, self.limit), move |(state, remaining)| {
+            let root = root.clone();
+            let opts = opts.clone();
+            let hooks = hooks.clone();
+            let schema = schema.clone();
+            let projection = projection.clone();
+            async move {
+                let mut parse = match state {
+                    ScanState::Done => return None,
+                    ScanState::NotStarted => spawn_parse_thread(&root, &opts, hooks),
+                    ScanState::Running(parse) => parse,
+                    ScanState::Draining(mut parse) => {
+                        // Only the verdict matters now.
+                        while let Some(file) = parse.files.recv().await {
+                            if let Err(e) = file {
+                                return Some((Err(parse_failed(e)), (ScanState::Done, remaining)));
+                            }
+                        }
                         return None;
                     }
-                    let mut rx = match state {
-                        ScanState::NotStarted => spawn_parse_thread(&root, &opts, hooks),
-                        ScanState::Running(rx) => rx,
-                    };
-                    match rx.recv().await? {
-                        Ok(mut rows) => {
-                            let remaining = remaining.map(|max| {
-                                rows.truncate(max);
-                                max - rows.len()
-                            });
-                            let batch = build_batch(&schema, &projection, &rows);
-                            Some((batch, (ScanState::Running(rx), remaining)))
-                        }
-                        Err(e) => Some((
-                            Err(DataFusionError::Execution(format!(
-                                "documents parse failed: {e:#}"
-                            ))),
-                            // The thread sends nothing after an error.
-                            (ScanState::Running(rx), Some(0)),
-                        )),
+                };
+                match parse.files.recv().await? {
+                    Ok(mut rows) => {
+                        let remaining = remaining.map(|max| {
+                            rows.truncate(max);
+                            max - rows.len()
+                        });
+                        let batch = build_batch(&schema, &projection, &rows);
+                        let next = if remaining == Some(0) {
+                            parse.finish.store(true, Ordering::SeqCst);
+                            ScanState::Draining(parse)
+                        } else {
+                            ScanState::Running(parse)
+                        };
+                        Some((batch, (next, remaining)))
                     }
+                    // The thread sends nothing after an error.
+                    Err(e) => Some((Err(parse_failed(e)), (ScanState::Done, remaining))),
                 }
-            },
-        );
+            }
+        });
 
         Box::pin(RecordBatchStreamAdapter::new(
             self.projected_schema.clone(),
             batches,
         ))
     }
+}
+
+fn parse_failed(e: AnyError) -> DataFusionError {
+    DataFusionError::Execution(format!("documents parse failed: {e:#}"))
 }
 
 /// Build one projected batch from a file's parsed rows.
@@ -530,6 +552,64 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let started = started.load(Ordering::SeqCst);
         assert!(started <= 4, "{started} of 8 files started for LIMIT 2");
+    }
+
+    /// `LIMIT` reached by the only file still waits for the scan's verdict:
+    /// a scan-wide failure after that file ends the query with it, as the
+    /// collecting scan did (Codex review on #333).
+    #[tokio::test]
+    async fn a_limit_keeps_the_end_of_scan_verdict() {
+        let dir = text_files(1);
+        let hooks = ScanHooks {
+            fail_at_end: true,
+            ..ScanHooks::default()
+        };
+        let exec = scan_exec(dir.path(), hooks, Some(1));
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let first = stream.next().await.expect("the file").expect("its batch");
+        assert_eq!(first.num_rows(), 1);
+        let verdict = stream
+            .next()
+            .await
+            .expect("the verdict")
+            .expect_err("the end-of-scan failure");
+        assert!(
+            verdict.to_string().contains("end-of-scan verdict"),
+            "{verdict}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    /// A consumer that leaves is noticed before every file, not only when a
+    /// file has rows to send: files that yield nothing do not keep the parse
+    /// going (Codex review on #333).
+    #[tokio::test]
+    async fn dropping_the_stream_stops_the_parse_even_over_files_without_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..8 {
+            // Empty text: no row unless `retain_empty_text`.
+            std::fs::write(dir.path().join(format!("empty-{i}.txt")), "").expect("write");
+        }
+        let started = Arc::new(AtomicUsize::new(0));
+        let exec = scan_exec(dir.path(), slow(100, &started), None);
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        // Start the parse, see nothing arrive, and leave.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), stream.next())
+                .await
+                .is_err()
+        );
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let started = started.load(Ordering::SeqCst);
+        assert!(
+            started <= 3,
+            "{started} of 8 empty files started after the drop"
+        );
     }
 
     /// A scan that fails as a whole (here: a root that does not exist) ends
