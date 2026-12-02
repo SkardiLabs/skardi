@@ -132,6 +132,21 @@ query execution, statement or pool acquisition timeouts, and it does not split
 pools. PostgreSQL and PgBouncer backend connection limits remain independent of
 these client pools.
 
+### Writes: one short transaction per insert
+
+An `INSERT ... SELECT` into a Postgres table pulls its input before it opens
+its transaction, so a slow input (a `documents` scan runs OCR file by file)
+never holds a connection `idle in transaction`, nor any lock the table takes
+on write, while it is read. It holds the rendered statements of up to
+`SKARDI_POSTGRES_INSERT_BUFFER_BYTES` (an engine environment variable, default
+134217728 = 128 MiB) and then sends them in one transaction. An input larger
+than that opens the transaction when the bound is reached and streams the
+rest; the engine logs a warning naming the table, the bound and the bytes
+held when that happens. Each input batch is rendered in slices of at most
+1024 rows. Raise the variable on a host with memory to spare per insert if
+the warning shows up; a value that is not a positive byte count falls back to
+the default with a warning.
+
 ## Running the Example
 
 1. **Set environment variables**:

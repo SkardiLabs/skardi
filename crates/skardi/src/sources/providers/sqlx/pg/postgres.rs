@@ -1521,8 +1521,10 @@ mod tests {
     use datafusion::physical_plan::{collect, displayable};
     use secrecy::ExposeSecret;
     use sqlx::postgres::PgPoolOptions;
+    use std::process;
     use std::sync::{Mutex, RwLock};
     use tokio::sync::oneshot;
+    use tokio::{task, time};
 
     // ─── build_sqlx_connection_url tests ────────────────────────────────
 
@@ -3895,7 +3897,7 @@ mod tests {
         );
         let ctx = SessionContext::new();
         let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
-        let waited = tokio::time::timeout(Duration::from_millis(300), output.next()).await;
+        let waited = time::timeout(Duration::from_millis(300), output.next()).await;
         assert!(
             waited.is_err(),
             "the insert finished before its input yielded: {:?}",
@@ -3927,7 +3929,7 @@ mod tests {
         );
         let ctx = SessionContext::new();
         let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
-        let waited = tokio::time::timeout(Duration::from_millis(300), output.next()).await;
+        let waited = time::timeout(Duration::from_millis(300), output.next()).await;
         assert!(
             waited.is_err(),
             "the insert began after the first batch: {:?}",
@@ -3989,7 +3991,7 @@ mod tests {
         );
         let ctx = SessionContext::new();
         let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
-        let item = tokio::time::timeout(Duration::from_millis(2000), output.next())
+        let item = time::timeout(Duration::from_millis(2000), output.next())
             .await
             .expect("the insert began before its input ended")
             .expect("an item");
@@ -4058,19 +4060,19 @@ mod tests {
     #[ignore]
     async fn live_no_session_is_idle_in_transaction_while_the_input_is_pending() {
         let (user, password) = (
-            std::env::var("PG_USER").expect("PG_USER"),
-            std::env::var("PG_PASSWORD").expect("PG_PASSWORD"),
+            env::var("PG_USER").expect("PG_USER"),
+            env::var("PG_PASSWORD").expect("PG_PASSWORD"),
         );
         let base = format!("postgres://{user}:{password}@127.0.0.1:5432/mydb?sslmode=disable");
         let admin = PgPool::connect(&base).await.expect("CI PostgreSQL service");
-        let table = format!("insert_gate_probe_{}", std::process::id());
+        let table = format!("insert_gate_probe_{}", process::id());
         sqlx::raw_sql(&format!(
             "CREATE TABLE IF NOT EXISTS public.{table} (id BIGINT)"
         ))
         .execute(&admin)
         .await
         .expect("create probe table");
-        let application_name = format!("skardi_insert_gate_{}", std::process::id());
+        let application_name = format!("skardi_insert_gate_{}", process::id());
         let writer_pool =
             PgPool::connect_lazy(&format!("{base}&application_name={application_name}"))
                 .expect("writer pool");
@@ -4084,9 +4086,9 @@ mod tests {
             InsertOp::Append,
         );
         let ctx = SessionContext::new();
-        let insert = tokio::spawn(collect(Arc::new(writer), ctx.task_ctx()));
+        let insert = task::spawn(collect(Arc::new(writer), ctx.task_ctx()));
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        time::sleep(Duration::from_millis(500)).await;
         let in_transaction: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE application_name = $1 AND state LIKE 'idle in transaction%'",

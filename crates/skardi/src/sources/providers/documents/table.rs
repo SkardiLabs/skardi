@@ -421,6 +421,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::StreamExt;
+    use tokio::{task, time};
 
     /// A directory of `n` one-line text files: they take the direct text
     /// path, so these tests need neither PDFium nor an OCR server.
@@ -476,9 +477,9 @@ mod tests {
 
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticker_ticks = ticks.clone();
-        let ticker = tokio::spawn(async move {
+        let ticker = task::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
                 ticker_ticks.fetch_add(1, Ordering::SeqCst);
             }
         });
@@ -522,7 +523,7 @@ mod tests {
 
         // Long enough for the remaining seven files (700 ms) had the scan
         // gone on.
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        time::sleep(Duration::from_millis(1000)).await;
         let started = started.load(Ordering::SeqCst);
         assert!(
             started <= 3,
@@ -548,7 +549,7 @@ mod tests {
         drop(stream);
         assert_eq!(rows, 2);
 
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        time::sleep(Duration::from_millis(1000)).await;
         let started = started.load(Ordering::SeqCst);
         assert!(started <= 4, "{started} of 8 files started for LIMIT 2");
     }
@@ -598,12 +599,12 @@ mod tests {
             .expect("execute");
         // Start the parse, see nothing arrive, and leave.
         assert!(
-            tokio::time::timeout(Duration::from_millis(150), stream.next())
+            time::timeout(Duration::from_millis(150), stream.next())
                 .await
                 .is_err()
         );
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        time::sleep(Duration::from_millis(1000)).await;
         let started = started.load(Ordering::SeqCst);
         assert!(
             started <= 3,
@@ -621,7 +622,7 @@ mod tests {
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute");
         assert!(stream.next().await.is_none());
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
         assert_eq!(started.load(Ordering::SeqCst), 0);
         assert!(exec.execute(1, Arc::new(TaskContext::default())).is_err());
     }
@@ -643,12 +644,12 @@ mod tests {
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute");
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), stream.next())
+            time::timeout(Duration::from_millis(100), stream.next())
                 .await
                 .is_err()
         );
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        time::sleep(Duration::from_millis(1000)).await;
         assert_eq!(
             listed.load(Ordering::SeqCst),
             0,

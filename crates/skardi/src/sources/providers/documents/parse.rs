@@ -24,6 +24,8 @@ use liteparse::config::ImageMode as LpImageMode;
 use liteparse::types::PdfInput;
 use liteparse::{LiteParse, LiteParseConfig, OutputFormat};
 use tokio::sync::mpsc;
+#[cfg(test)]
+use tokio::time;
 
 use crate::sources::providers::blob::{BlobEntry, BlobStore, ListOptions, Loc, ReadOptions};
 
@@ -737,7 +739,7 @@ impl ScanHooks {
     async fn before_listing(&self) {
         #[cfg(test)]
         if let Some(delay) = self.listing_delay {
-            tokio::time::sleep(delay).await;
+            time::sleep(delay).await;
         }
     }
 
