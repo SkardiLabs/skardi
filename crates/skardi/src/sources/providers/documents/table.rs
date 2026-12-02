@@ -1,7 +1,7 @@
 //! `DocumentsTable` — a read-only DataFusion `TableProvider` exposing a folder
-//! of files as `(file, page)` rows. Structure mirrors the Redis provider's
-//! `RedisScanExec`: a fixed schema, a single-partition scan, and a
-//! `MemoryStream` of one `RecordBatch`.
+//! of files as `(file, page)` rows: a fixed schema and a single-partition scan
+//! that yields one `RecordBatch` per parsed file. The parse runs on its own OS
+//! thread (see [`super::parse::parse_source_stream`]), never on an async worker.
 
 use std::any::Any;
 use std::fmt::{self, Formatter};
@@ -16,13 +16,13 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use datafusion::prelude::Expr;
 
-use super::parse::{ParseOptions, ParsedPage, parse_source};
+use super::parse::{FileRowsResult, ParseOptions, ParsedPage, ScanHooks, spawn_parse_thread};
 
 /// The fixed row schema produced by every `documents` source (spec §2).
 static DOCUMENTS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
@@ -96,11 +96,13 @@ impl TableProvider for DocumentsTable {
             projection,
             limit,
             properties: Arc::new(properties),
+            hooks: ScanHooks::default(),
         }))
     }
 }
 
-/// Single-partition scan that parses the source and emits one `RecordBatch`.
+/// Single-partition scan that parses the source and emits one `RecordBatch`
+/// per file.
 #[derive(Debug)]
 struct DocumentsScanExec {
     root: String,
@@ -109,43 +111,94 @@ struct DocumentsScanExec {
     projection: Vec<usize>,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
+    hooks: ScanHooks,
+}
+
+/// Where a scan stream stands: the parse thread starts at the first poll, so a
+/// plan that is executed but never polled parses nothing.
+enum ScanState {
+    NotStarted,
+    Running(tokio::sync::mpsc::Receiver<FileRowsResult>),
 }
 
 impl DocumentsScanExec {
-    fn fetch_partition(&self, _partition: usize) -> datafusion::common::Result<RecordBatch> {
-        // TODO(scale): parse_source runs eagerly here and parses the entire
-        // directory into memory in one shot, blocking this tokio worker for the
-        // duration. For large sources this should move to spawn_blocking and/or
-        // stream batches per file (a RecordBatchStream that yields as each file
-        // parses) instead of materializing one big batch. v1: eager is fine.
-        let mut rows = parse_source(&self.root, &self.opts)
-            .map_err(|e| DataFusionError::Execution(format!("documents parse failed: {:#}", e)))?;
+    /// The scan as a stream of one batch per parsed file.
+    ///
+    /// Dropping the stream drops the receiver, which tells the parse thread to
+    /// stop before its next file. `limit` is applied across files, and the
+    /// stream ends (stopping the thread the same way) once it is reached.
+    fn scan_stream(&self) -> SendableRecordBatchStream {
+        let root = self.root.clone();
+        let opts = self.opts.clone();
+        let hooks = self.hooks.clone();
+        let schema = self.projected_schema.clone();
+        let projection = self.projection.clone();
+        let remaining = self.limit;
 
-        // TODO(pushdown): `limit` is applied after parsing everything, then
-        // truncating — there is no limit/predicate pushdown into parse_source, so
-        // a `LIMIT 1` still parses the whole directory. Acceptable for v1; a
-        // future version could stop parsing once `limit` rows are produced.
-        if let Some(max) = self.limit {
-            rows.truncate(max);
-        }
+        let batches = futures::stream::unfold(
+            (ScanState::NotStarted, remaining),
+            move |(state, remaining)| {
+                let root = root.clone();
+                let opts = opts.clone();
+                let hooks = hooks.clone();
+                let schema = schema.clone();
+                let projection = projection.clone();
+                async move {
+                    if remaining == Some(0) {
+                        return None;
+                    }
+                    let mut rx = match state {
+                        ScanState::NotStarted => spawn_parse_thread(&root, &opts, hooks),
+                        ScanState::Running(rx) => rx,
+                    };
+                    match rx.recv().await? {
+                        Ok(mut rows) => {
+                            let remaining = remaining.map(|max| {
+                                rows.truncate(max);
+                                max - rows.len()
+                            });
+                            let batch = build_batch(&schema, &projection, &rows);
+                            Some((batch, (ScanState::Running(rx), remaining)))
+                        }
+                        Err(e) => Some((
+                            Err(DataFusionError::Execution(format!(
+                                "documents parse failed: {e:#}"
+                            ))),
+                            // The thread sends nothing after an error.
+                            (ScanState::Running(rx), Some(0)),
+                        )),
+                    }
+                }
+            },
+        );
 
-        let row_count = rows.len();
-        let arrays: Vec<ArrayRef> = self
-            .projection
-            .iter()
-            .map(|&col_idx| build_column(col_idx, &rows))
-            .collect();
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.projected_schema.clone(),
+            batches,
+        ))
+    }
+}
 
-        if arrays.is_empty() {
-            // Empty projection (e.g. `count(*)`): supply the row count explicitly
-            // so aggregates see the real cardinality.
-            let options = RecordBatchOptions::new().with_row_count(Some(row_count));
-            RecordBatch::try_new_with_options(self.projected_schema.clone(), arrays, &options)
-                .map_err(|e| DataFusionError::Execution(format!("building RecordBatch: {}", e)))
-        } else {
-            RecordBatch::try_new(self.projected_schema.clone(), arrays)
-                .map_err(|e| DataFusionError::Execution(format!("building RecordBatch: {}", e)))
-        }
+/// Build one projected batch from a file's parsed rows.
+fn build_batch(
+    schema: &SchemaRef,
+    projection: &[usize],
+    rows: &[ParsedPage],
+) -> datafusion::common::Result<RecordBatch> {
+    let arrays: Vec<ArrayRef> = projection
+        .iter()
+        .map(|&col_idx| build_column(col_idx, rows))
+        .collect();
+
+    if arrays.is_empty() {
+        // Empty projection (e.g. `count(*)`): supply the row count explicitly
+        // so aggregates see the real cardinality.
+        let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+        RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
+            .map_err(|e| DataFusionError::Execution(format!("building RecordBatch: {}", e)))
+    } else {
+        RecordBatch::try_new(schema.clone(), arrays)
+            .map_err(|e| DataFusionError::Execution(format!("building RecordBatch: {}", e)))
     }
 }
 
@@ -229,9 +282,12 @@ impl ExecutionPlan for DocumentsScanExec {
         partition: usize,
         _context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
-        let batch = self.fetch_partition(partition)?;
-        let schema = self.schema();
-        Ok(Box::pin(MemoryStream::try_new(vec![batch], schema, None)?))
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "DocumentsScanExec has one partition, asked for {partition}"
+            )));
+        }
+        Ok(self.scan_stream())
     }
 }
 
@@ -332,5 +388,190 @@ mod tests {
             "expected DocumentsScanExec in plan: {plan_text}"
         );
         Ok(())
+    }
+
+    // ─── The scan streams per file, off the async workers ──────────────
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures::StreamExt;
+
+    /// A directory of `n` one-line text files: they take the direct text
+    /// path, so these tests need neither PDFium nor an OCR server.
+    fn text_files(n: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..n {
+            std::fs::write(
+                dir.path().join(format!("file-{i:02}.txt")),
+                format!("text {i}"),
+            )
+            .expect("write fixture");
+        }
+        dir
+    }
+
+    fn scan_exec(
+        root: &std::path::Path,
+        hooks: ScanHooks,
+        limit: Option<usize>,
+    ) -> DocumentsScanExec {
+        let schema = DocumentsTable::full_schema();
+        let projection: Vec<usize> = (0..schema.fields().len()).collect();
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Both,
+            Boundedness::Bounded,
+        );
+        DocumentsScanExec {
+            root: root.to_str().expect("utf-8 path").to_string(),
+            opts: ParseOptions::from_map(None),
+            projected_schema: schema,
+            projection,
+            limit,
+            properties: Arc::new(properties),
+            hooks,
+        }
+    }
+
+    fn slow(delay_ms: u64, started: &Arc<AtomicUsize>) -> ScanHooks {
+        ScanHooks {
+            per_file_delay: Some(Duration::from_millis(delay_ms)),
+            files_started: Some(started.clone()),
+            ..ScanHooks::default()
+        }
+    }
+
+    /// On a runtime with a single worker, a ticker task keeps running while
+    /// the scan parses three files of 200 ms each. With the parse on the
+    /// worker itself (before this change) the ticker could not run at all
+    /// until the whole chunk was parsed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_parse_does_not_stall_other_tasks_on_the_runtime() {
+        let dir = text_files(3);
+        let started = Arc::new(AtomicUsize::new(0));
+        let exec = scan_exec(dir.path(), slow(200, &started), None);
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker_ticks = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticker_ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let mut rows = 0;
+        let mut batches = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.expect("batch").num_rows();
+            batches += 1;
+        }
+        ticker.abort();
+
+        assert_eq!(rows, 3);
+        assert_eq!(batches, 3, "one batch per file");
+        let ticks = ticks.load(Ordering::SeqCst);
+        // About 60 ticks fit in 600 ms; 20 leaves room for a slow machine.
+        assert!(
+            ticks >= 20,
+            "the runtime was blocked: {ticks} ticks in ~600 ms"
+        );
+    }
+
+    /// Dropping the stream after the first file stops the parse thread
+    /// before it starts more than the file already in hand: at most the
+    /// delivered file, one waiting in the channel and one being parsed.
+    #[tokio::test]
+    async fn dropping_the_stream_stops_the_parse_before_the_next_file() {
+        let dir = text_files(8);
+        let started = Arc::new(AtomicUsize::new(0));
+        let exec = scan_exec(dir.path(), slow(100, &started), None);
+
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let first = stream.next().await.expect("a first file").expect("batch");
+        assert_eq!(first.num_rows(), 1);
+        drop(stream);
+
+        // Long enough for the remaining seven files (700 ms) had the scan
+        // gone on.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let started = started.load(Ordering::SeqCst);
+        assert!(
+            started <= 3,
+            "the parse went on after the stream was dropped: {started} of 8 files started"
+        );
+    }
+
+    /// `LIMIT` ends the stream once reached, which stops the parse the same
+    /// way instead of parsing the whole source and truncating.
+    #[tokio::test]
+    async fn a_limit_stops_the_parse_once_reached() {
+        let dir = text_files(8);
+        let started = Arc::new(AtomicUsize::new(0));
+        let exec = scan_exec(dir.path(), slow(100, &started), Some(2));
+
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.expect("batch").num_rows();
+        }
+        drop(stream);
+        assert_eq!(rows, 2);
+
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let started = started.load(Ordering::SeqCst);
+        assert!(started <= 4, "{started} of 8 files started for LIMIT 2");
+    }
+
+    /// A scan that fails as a whole (here: a root that does not exist) ends
+    /// the stream with that error, not with an empty result.
+    #[tokio::test]
+    async fn a_failed_scan_is_a_stream_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let exec = scan_exec(&missing, ScanHooks::default(), None);
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let error = stream
+            .next()
+            .await
+            .expect("an item")
+            .expect_err("the scan must fail");
+        assert!(
+            error.to_string().contains("documents parse failed"),
+            "{error}"
+        );
+        assert!(stream.next().await.is_none(), "nothing after the error");
+    }
+
+    /// A panic on the parse thread is an error, never a quiet end of the
+    /// stream that would read as "no more files".
+    #[tokio::test]
+    async fn a_panicking_parse_is_a_stream_error() {
+        let dir = text_files(2);
+        let hooks = ScanHooks {
+            panic_on_file: true,
+            ..ScanHooks::default()
+        };
+        let exec = scan_exec(dir.path(), hooks, None);
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let error = stream
+            .next()
+            .await
+            .expect("an item")
+            .expect_err("a panic must surface");
+        assert!(error.to_string().contains("panicked"), "{error}");
     }
 }

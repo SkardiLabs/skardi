@@ -612,21 +612,136 @@ fn split_table_row(line: &str) -> Vec<String> {
 ///
 /// Per-file errors are logged (`tracing::warn`) and skipped; remaining files
 /// still produce rows. An empty / unmatched source returns zero rows.
+///
+/// This is the collecting form, for callers outside an async context. The
+/// DataFusion scan uses [`parse_source_stream`], which never blocks an async
+/// worker and delivers rows per file.
 pub fn parse_source(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> {
     let root = root.to_string();
     let opts = opts.clone();
 
-    // liteparse's parse APIs are async (PDFium FFI + optional OCR). The
-    // DataFusion scan path calls this from inside a tokio worker thread, so we
-    // can't build/`block_on` a runtime here directly (nested-runtime panic).
-    // Run the whole parse on a dedicated OS thread that owns its own
-    // current-thread runtime, keeping `parse_source` a plain synchronous call.
+    // liteparse's parse APIs are async (PDFium FFI + optional OCR), so the
+    // scan loop owns its own current-thread runtime and must run on a thread
+    // that is not inside one: a dedicated OS thread.
     std::thread::scope(|scope| {
         scope
-            .spawn(move || parse_source_blocking(&root, &opts))
+            .spawn(move || -> Result<Vec<ParsedPage>> {
+                let mut rows = Vec::new();
+                parse_source_blocking(
+                    &root,
+                    &opts,
+                    &ScanHooks::default(),
+                    &mut |mut file_rows| {
+                        rows.append(&mut file_rows);
+                        FileSink::Continue
+                    },
+                )?;
+                Ok(rows)
+            })
             .join()
             .map_err(|_| anyhow::anyhow!("documents parse thread panicked"))?
     })
+}
+
+/// Rows of one parsed file, or the error that ended the scan.
+pub type FileRowsResult = Result<Vec<ParsedPage>>;
+
+/// Parse every matching file under `root` on a dedicated OS thread, delivering
+/// the rows of each file as soon as that file is parsed.
+///
+/// The returned receiver yields one `Ok(rows)` per file that produced rows,
+/// then at most one `Err` if the scan as a whole failed (an unresolvable
+/// root, a failed listing, every file failing, every image write failing),
+/// and then closes. A panic on the parse thread is delivered as an `Err`,
+/// never as a silent early end.
+///
+/// The channel holds one file, so at most about two files' rows are in memory
+/// at once. When the receiver is dropped the parse thread stops before the
+/// next file: a file already being parsed (OCR included) runs to its end,
+/// nothing after it is fetched or parsed.
+pub fn parse_source_stream(
+    root: &str,
+    opts: &ParseOptions,
+) -> tokio::sync::mpsc::Receiver<FileRowsResult> {
+    spawn_parse_thread(root, opts, ScanHooks::default())
+}
+
+/// Test-only instrumentation of the scan loop; zero-sized in normal builds.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ScanHooks {
+    /// Sleep this long before parsing each file, standing in for a slow parse.
+    #[cfg(test)]
+    pub(super) per_file_delay: Option<std::time::Duration>,
+    /// Incremented when the loop starts fetching a file.
+    #[cfg(test)]
+    pub(super) files_started: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Panic when the loop starts a file, standing in for a parser crash.
+    #[cfg(test)]
+    pub(super) panic_on_file: bool,
+}
+
+impl ScanHooks {
+    fn file_started(&self) {
+        #[cfg(test)]
+        {
+            if let Some(counter) = &self.files_started {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if let Some(delay) = self.per_file_delay {
+                std::thread::sleep(delay);
+            }
+            if self.panic_on_file {
+                panic!("documents scan hook: parser crash");
+            }
+        }
+    }
+}
+
+/// What the scan loop does after handing a file's rows to its sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileSink {
+    Continue,
+    /// The consumer is gone: stop before the next file.
+    Stop,
+}
+
+pub(super) fn spawn_parse_thread(
+    root: &str,
+    opts: &ParseOptions,
+    hooks: ScanHooks,
+) -> tokio::sync::mpsc::Receiver<FileRowsResult> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<FileRowsResult>(1);
+    let root = root.to_string();
+    let opts = opts.clone();
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("documents-parse".to_string())
+        .spawn(move || {
+            let tx = thread_tx;
+            let body = std::panic::AssertUnwindSafe(|| {
+                parse_source_blocking(&root, &opts, &hooks, &mut |file_rows| {
+                    // `blocking_send` fails only when the receiver is gone.
+                    match tx.blocking_send(Ok(file_rows)) {
+                        Ok(()) => FileSink::Continue,
+                        Err(_) => FileSink::Stop,
+                    }
+                })
+            });
+            let outcome = match std::panic::catch_unwind(body) {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e,
+                Err(_) => anyhow::anyhow!("documents parse thread panicked"),
+            };
+            // The receiver may already be gone; then nobody needs the error.
+            let _ = tx.blocking_send(Err(outcome));
+        });
+    if let Err(e) = spawned {
+        // The channel is empty here, so `try_send` cannot be refused for space.
+        let _ = tx.try_send(Err(anyhow::anyhow!(
+            "documents: failed to start the parse thread: {e}"
+        )));
+    }
+    rx
 }
 
 /// The actual blocking parse loop, run on a thread that owns a tokio runtime.
@@ -634,7 +749,12 @@ pub fn parse_source(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> 
 /// The read `path` and write `image_store` backends are resolved **here**, on
 /// this thread, so any S3 `object_store` client is built on the same runtime it
 /// is polled from (avoids reqwest connection-pool cross-runtime hazards).
-fn parse_source_blocking(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> {
+fn parse_source_blocking(
+    root: &str,
+    opts: &ParseOptions,
+    hooks: &ScanHooks,
+    sink: &mut dyn FnMut(Vec<ParsedPage>) -> FileSink,
+) -> Result<()> {
     let (read_store, prefix_loc) = BlobStore::resolve(root)
         .with_context(|| format!("documents: resolving source path {root}"))?;
 
@@ -647,20 +767,20 @@ fn parse_source_blocking(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPa
         None => (None, None),
     };
 
-    scan_blocking(
+    scan_each(
         &read_store,
         &prefix_loc,
         write_store.as_ref(),
         image_base.as_ref(),
         opts,
+        hooks,
+        sink,
     )
 }
 
-/// List -> read -> parse over already-resolved backends: the scan loop behind
-/// [`parse_source`]. Builds its own current-thread runtime, so it must be
-/// called from a thread that is not inside one (the dedicated parse thread).
-/// Split from [`parse_source_blocking`] only so tests can drive the real loop
+/// [`scan_each`] collecting every row; for tests that drive the real loop
 /// over an in-memory object store.
+#[cfg(test)]
 fn scan_blocking(
     read_store: &BlobStore,
     prefix_loc: &Loc,
@@ -668,6 +788,40 @@ fn scan_blocking(
     image_base: Option<&Loc>,
     opts: &ParseOptions,
 ) -> Result<Vec<ParsedPage>> {
+    let mut rows = Vec::new();
+    scan_each(
+        read_store,
+        prefix_loc,
+        write_store,
+        image_base,
+        opts,
+        &ScanHooks::default(),
+        &mut |mut file_rows| {
+            rows.append(&mut file_rows);
+            FileSink::Continue
+        },
+    )?;
+    Ok(rows)
+}
+
+/// List -> read -> parse over already-resolved backends: the scan loop behind
+/// [`parse_source`] and [`parse_source_stream`]. Hands each file's rows to
+/// `sink` as soon as the file is parsed. Builds its own current-thread
+/// runtime, so it must be called from a thread that is not inside one (the
+/// dedicated parse thread).
+///
+/// Stops before the next file when `sink` answers [`FileSink::Stop`]; a scan
+/// stopped that way returns `Ok` without the end-of-scan checks, because its
+/// consumer is gone.
+fn scan_each(
+    read_store: &BlobStore,
+    prefix_loc: &Loc,
+    write_store: Option<&BlobStore>,
+    image_base: Option<&Loc>,
+    opts: &ParseOptions,
+    hooks: &ScanHooks,
+    sink: &mut dyn FnMut(Vec<ParsedPage>) -> FileSink,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -676,7 +830,6 @@ fn scan_blocking(
     let entries = runtime.block_on(list_docs(read_store, prefix_loc, opts, image_base))?;
     let total = entries.len();
 
-    let mut rows = Vec::new();
     let mut ok_files = 0usize;
     let mut writes = WriteTally::default();
     for BlobEntry {
@@ -685,6 +838,7 @@ fn scan_blocking(
         ..
     } in entries
     {
+        hooks.file_started();
         let bytes = match runtime.block_on(read_store.get(&loc, ReadOptions::follow())) {
             Ok(b) => b,
             Err(e) => {
@@ -710,9 +864,16 @@ fn scan_blocking(
             ))
         };
         match parsed {
-            Ok(mut page_rows) => {
+            Ok(page_rows) => {
                 ok_files += 1;
-                rows.append(&mut page_rows);
+                if !page_rows.is_empty() && sink(page_rows) == FileSink::Stop {
+                    tracing::debug!(
+                        "documents: the consumer stopped the scan after {}; the remaining files \
+                         were not parsed",
+                        rel_path
+                    );
+                    return Ok(());
+                }
             }
             Err(e) => {
                 tracing::warn!("documents: skipping {}: {:#}", rel_path, e);
@@ -755,7 +916,7 @@ fn scan_blocking(
         );
     }
 
-    Ok(rows)
+    Ok(())
 }
 
 /// Validate the configured modes are satisfiable, surfacing problems at

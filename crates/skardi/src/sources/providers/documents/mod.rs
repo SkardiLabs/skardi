@@ -42,7 +42,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use datafusion::prelude::SessionContext;
 
-pub use parse::{ImageMode, OcrMode, ParseOptions, ParsedPage, parse_source, preflight};
+pub use parse::{
+    FileRowsResult, ImageMode, OcrMode, ParseOptions, ParsedPage, parse_source,
+    parse_source_stream, preflight,
+};
 pub use table::DocumentsTable;
 
 /// Register a `documents` source as a DataFusion table.
