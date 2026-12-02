@@ -32,7 +32,7 @@ use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresC
 use datafusion_table_providers::sql::sql_provider_datafusion::SqlTable;
 use futures::{StreamExt, stream};
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
@@ -924,7 +924,7 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
             // before it would sit `idle in transaction` across the whole
             // wait, holding a pooled connection and any lock the destination
             // takes on write.
-            let mut tx: Option<sqlx::Transaction<'static, sqlx::Postgres>> = None;
+            let mut tx: Option<Transaction<'static, Postgres>> = None;
 
             // Collect and insert batches from all input partitions
             for mut input_stream in input_streams {
@@ -984,7 +984,7 @@ async fn begin_insert(
     pool: &PgPool,
     table_ref: &TableReference,
     op: InsertOp,
-) -> DataFusionResult<sqlx::Transaction<'static, sqlx::Postgres>> {
+) -> DataFusionResult<Transaction<'static, Postgres>> {
     let mut tx = pool
         .begin()
         .await

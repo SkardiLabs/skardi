@@ -24,6 +24,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use datafusion::prelude::Expr;
+use futures::stream::unfold;
 
 use super::parse::{ParseOptions, ParseStream, ParsedPage, ScanHooks, spawn_parse_thread};
 
@@ -148,7 +149,7 @@ impl DocumentsScanExec {
             ScanState::NotStarted
         };
 
-        let batches = futures::stream::unfold((initial, self.limit), move |(state, remaining)| {
+        let batches = unfold((initial, self.limit), move |(state, remaining)| {
             let root = root.clone();
             let opts = opts.clone();
             let hooks = hooks.clone();
