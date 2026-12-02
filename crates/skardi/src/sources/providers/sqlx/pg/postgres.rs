@@ -3758,6 +3758,24 @@ mod tests {
             .expect("lazy pool")
     }
 
+    /// The stand-in input is a well-formed leaf plan, so the insert treats it
+    /// like a real scan.
+    #[test]
+    fn the_gated_input_is_a_leaf_plan() {
+        let (_open, gate) = tokio::sync::oneshot::channel();
+        let input = Arc::new(GatedExec::new(one_id_batch(1), gate));
+        assert_eq!(input.name(), "GatedExec");
+        assert!(input.children().is_empty());
+        assert!(input.as_any().is::<GatedExec>());
+        assert_eq!(input.schema(), one_id_batch(1).schema());
+        assert_eq!(format!("{input:?}"), "GatedExec");
+        let same = Arc::clone(&input).with_new_children(vec![]).unwrap();
+        assert_eq!(
+            format!("{}", displayable(same.as_ref()).one_line()).trim(),
+            "GatedExec"
+        );
+    }
+
     /// While the input has yielded nothing, the insert must not have begun a
     /// transaction. Before this fix `BEGIN` was sent before the first pull,
     /// so against this pool the insert failed within 50 ms ("Failed to begin

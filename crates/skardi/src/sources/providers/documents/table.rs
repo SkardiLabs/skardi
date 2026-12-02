@@ -612,6 +612,21 @@ mod tests {
         );
     }
 
+    /// `LIMIT 0` parses nothing: the stream ends before starting the parse.
+    #[tokio::test]
+    async fn a_zero_limit_starts_no_parse() {
+        let dir = text_files(2);
+        let started = Arc::new(AtomicUsize::new(0));
+        let exec = scan_exec(dir.path(), slow(0, &started), Some(0));
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        assert!(stream.next().await.is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert!(exec.execute(1, Arc::new(TaskContext::default())).is_err());
+    }
+
     /// A scan that fails as a whole (here: a root that does not exist) ends
     /// the stream with that error, not with an empty result.
     #[tokio::test]
