@@ -330,6 +330,23 @@ fn loc_is_under(entry: &Loc, base: &Loc) -> bool {
     }
 }
 
+/// The header every OCR request for a file carries: the file's
+/// [`doc_id_for`] (a hex digest, so always a valid header value). An OCR
+/// service can then account its work per file, for example to bound the
+/// pages or time one file may take.
+pub const OCR_DOCUMENT_HEADER: &str = "X-Skardi-Document";
+
+/// The liteparse config for one file: [`build_config`] plus the file's
+/// [`OCR_DOCUMENT_HEADER`] when an OCR server is configured.
+fn config_for_file(opts: &ParseOptions, rel_path: &str) -> LiteParseConfig {
+    let mut cfg = build_config(opts);
+    if cfg.ocr_server_url.is_some() {
+        cfg.ocr_server_headers
+            .push((OCR_DOCUMENT_HEADER.to_string(), doc_id_for(rel_path)));
+    }
+    cfg
+}
+
 /// Build the liteparse config for a parse run.
 fn build_config(opts: &ParseOptions) -> LiteParseConfig {
     let mut cfg = LiteParseConfig {
@@ -395,7 +412,7 @@ async fn parse_file(
     write_store: Option<&BlobStore>,
     writes: &mut WriteTally,
 ) -> Result<Vec<ParsedPage>> {
-    let mut cfg = build_config(opts);
+    let mut cfg = config_for_file(opts, rel_path);
 
     // OCR Auto: ask liteparse which pages need OCR and only enable it when at
     // least one does. liteparse applies OCR per-page internally on text-sparse
@@ -1035,6 +1052,28 @@ mod tests {
             msg.contains("failed to fetch/parse"),
             "expected wholesale-failure hard error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn ocr_requests_name_their_file() {
+        let with_server = ParseOptions {
+            ocr_server_url: Some("http://127.0.0.1:18070/ocr".into()),
+            ..ParseOptions::default()
+        };
+        let cfg = config_for_file(&with_server, "batch-a/scan.pdf");
+        assert_eq!(
+            cfg.ocr_server_headers,
+            vec![(
+                OCR_DOCUMENT_HEADER.to_string(),
+                doc_id_for("batch-a/scan.pdf")
+            )]
+        );
+        // The same id the rows carry, so the service's per-file account and
+        // the corpus rows can be joined.
+        assert_eq!(doc_id_for("batch-a/scan.pdf").len(), 64);
+
+        let without = config_for_file(&ParseOptions::default(), "batch-a/scan.pdf");
+        assert!(without.ocr_server_headers.is_empty());
     }
 
     #[test]
