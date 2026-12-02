@@ -43,8 +43,8 @@ use anyhow::Result;
 use datafusion::prelude::SessionContext;
 
 pub use parse::{
-    FileRowsResult, ImageMode, OcrMode, ParseOptions, ParsedPage, parse_source,
-    parse_source_stream, preflight,
+    FileRowsResult, ImageMode, OCR_DOCUMENT_HEADER, OcrMode, ParseOptions, ParsedPage,
+    parse_source, parse_source_stream, preflight,
 };
 pub use table::DocumentsTable;
 
