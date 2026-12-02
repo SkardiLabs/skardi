@@ -2590,42 +2590,56 @@ mod tests {
             .unwrap();
     }
 
-    /// Connections the server holds for one `application_name`.
-    async fn backends_for(admin: &PgPool, application_name: &str) -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")
-            .bind(application_name)
-            .fetch_one(admin)
-            .await
-            .expect("count backends")
+    /// The last statement of every backend the server holds for one
+    /// `application_name`.
+    async fn backends_for(admin: &PgPool, application_name: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT coalesce(query, '') FROM pg_stat_activity WHERE application_name = $1",
+        )
+        .bind(application_name)
+        .fetch_all(admin)
+        .await
+        .expect("list backends")
     }
 
-    /// Poll until the backend count satisfies `done`, or give up after a few
-    /// seconds and return the last count: a closed client socket takes a
-    /// moment to leave `pg_stat_activity`.
+    /// Poll until the backends satisfy `done`, or give up after a few seconds
+    /// and return the last listing: a closed client socket takes a moment to
+    /// leave `pg_stat_activity`.
     async fn settled_backends(
         admin: &PgPool,
         application_name: &str,
-        done: impl Fn(i64) -> bool,
-    ) -> i64 {
-        let mut count = backends_for(admin, application_name).await;
+        done: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let mut backends = backends_for(admin, application_name).await;
         for _ in 0..50 {
-            if done(count) {
+            if done(&backends) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-            count = backends_for(admin, application_name).await;
+            backends = backends_for(admin, application_name).await;
         }
-        count
+        backends
     }
 
-    /// Twenty tables on one database with one credential hold one read pool
-    /// and one write pool between them — measured on the server, not inferred
-    /// from the cache — and dropping every source closes them. Before pools
-    /// were shared this registration held forty connections.
+    /// Twenty tables on one database with one credential share one read pool
+    /// and one write pool, and dropping every source closes them.
+    ///
+    /// Asserted two ways. The cache must hold exactly one live pool of each
+    /// kind for the target. On the server, every backend must fit within those
+    /// two pools' configured maxima (2 + 2 here); twenty pools per kind would
+    /// leave at least forty. The exact count within a pool is not fixed: sqlx
+    /// hands a released connection back to its pool from a spawned task, so a
+    /// statement issued straight after another (registration runs two or three
+    /// introspection queries per table) can find the idle queue still empty and
+    /// open a second connection. That is the likely source of the third backend
+    /// CI measured with default pool sizes (3, stable for five seconds); the
+    /// failure message lists each backend's last statement to tell them apart.
     #[tokio::test]
     #[ignore]
     async fn twenty_tables_on_one_database_share_one_pool_pair() {
         const TABLES: usize = 20;
+        const READ_MAX: usize = 2;
+        const WRITE_MAX: usize = 2;
         let (user, password) = (
             std::env::var("PG_USER").expect("PG_USER"),
             std::env::var("PG_PASSWORD").expect("PG_PASSWORD"),
@@ -2644,12 +2658,14 @@ mod tests {
             .expect("create probe table");
         }
         // Unique per run, and part of the pool key, so only this test's pools
-        // are counted.
+        // and backends are counted.
         let application_name = format!("skardi_pool_share_{}", std::process::id());
-        assert_eq!(backends_for(&admin, &application_name).await, 0);
+        let ours = |key: &PoolKey| key.param("application_name") == Some(application_name.as_str());
+        assert!(backends_for(&admin, &application_name).await.is_empty());
 
         let dsn = format!(
-            "postgresql://127.0.0.1:5432/mydb?sslmode=disable&application_name={application_name}"
+            "postgresql://127.0.0.1:5432/mydb?sslmode=disable&application_name={application_name}\
+             &connection_pool_size={READ_MAX}&write_connection_pool_size={WRITE_MAX}"
         );
         let mut ctx = SessionContext::new();
         for i in 0..TABLES {
@@ -2674,18 +2690,48 @@ mod tests {
             query_all(&ctx, &format!("SELECT count(*) FROM probe_{i}")).await;
         }
 
-        // One idle connection in each of the two shared pools; sequential
-        // queries never need a second one.
-        let held = settled_backends(&admin, &application_name, |n| n <= 2).await;
+        assert_eq!(
+            (
+                READ_POOLS.live_pools_where(ours),
+                SQLX_POOLS.live_pools_where(ours)
+            ),
+            (1, 1),
+            "{TABLES} sources on one target must share one read and one sqlx pool"
+        );
+        // Wait out the read pool's throwaway connection-test backend.
+        let held = settled_backends(&admin, &application_name, |b| {
+            b.len() <= READ_MAX + WRITE_MAX
+        })
+        .await;
+        // Only the total is asserted: each pool's own maximum bounds its share.
+        // The breakdown in the message tells the pools apart (introspection runs
+        // on the sqlx pool, table scans on the read pool).
+        let introspection = held
+            .iter()
+            .filter(|query| query.contains("information_schema"))
+            .count();
         assert!(
-            (1..=2).contains(&held),
-            "{TABLES} tables on one target must hold at most one read and one \
-             write connection, found {held}"
+            !held.is_empty() && held.len() <= READ_MAX + WRITE_MAX,
+            "{TABLES} tables on one target must fit in one read pool (max {READ_MAX}) and \
+             one sqlx pool (max {WRITE_MAX}); found {} backends, {introspection} last \
+             running introspection: {held:?}",
+            held.len()
         );
 
         drop(ctx);
-        let left = settled_backends(&admin, &application_name, |n| n == 0).await;
-        assert_eq!(left, 0, "dropping every source must close the shared pools");
+        assert_eq!(
+            (
+                READ_POOLS.live_pools_where(ours),
+                SQLX_POOLS.live_pools_where(ours)
+            ),
+            (0, 0),
+            "the cache must not keep the pools alive"
+        );
+        let left = settled_backends(&admin, &application_name, |b| b.is_empty()).await;
+        assert!(
+            left.is_empty(),
+            "dropping every source must close the shared pools: {left:?}"
+        );
 
         for i in 0..TABLES {
             sqlx::raw_sql(&format!("DROP TABLE public.pool_share_probe_{i}"))

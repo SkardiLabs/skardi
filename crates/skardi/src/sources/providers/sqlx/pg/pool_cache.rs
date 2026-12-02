@@ -63,6 +63,15 @@ impl PoolKey {
             params,
         }
     }
+
+    /// The value of one connection parameter in this key.
+    #[cfg(test)]
+    pub(crate) fn param(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// One slot per key. The async mutex serializes creation for that key only,
@@ -130,10 +139,18 @@ impl<P> SharedPools<P> {
     /// Number of keys whose pool is still alive.
     #[cfg(test)]
     pub(crate) fn live_pools(&self) -> usize {
+        self.live_pools_where(|_| true)
+    }
+
+    /// Number of keys matching `select` whose pool is still alive.
+    #[cfg(test)]
+    pub(crate) fn live_pools_where(&self, select: impl Fn(&PoolKey) -> bool) -> usize {
         let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         slots
-            .values()
-            .filter(|slot| slot.try_lock().is_ok_and(|pool| pool.strong_count() > 0))
+            .iter()
+            .filter(|(key, slot)| {
+                select(key) && slot.try_lock().is_ok_and(|pool| pool.strong_count() > 0)
+            })
             .count()
     }
 }
