@@ -180,7 +180,6 @@ impl<P> SharedPools<P> {
     }
 
     /// Number of keys matching `select` whose pool is still alive.
-    #[cfg(test)]
     pub(crate) fn live_pools_where(&self, select: impl Fn(&PoolKey) -> bool) -> usize {
         let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
         slots
