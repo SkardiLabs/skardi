@@ -1237,6 +1237,30 @@ mod tests {
         assert!(without.ocr_server_headers.is_empty());
     }
 
+    /// The public streaming form: one item per file that produced rows, then
+    /// the channel closes; a source that fails as a whole ends with its error.
+    #[tokio::test]
+    async fn parse_source_stream_yields_each_file_then_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.md"] {
+            std::fs::write(dir.path().join(name), format!("text of {name}")).unwrap();
+        }
+        let mut rx = parse_source_stream(dir.path().to_str().unwrap(), &ParseOptions::default());
+        let mut paths = Vec::new();
+        while let Some(item) = rx.recv().await {
+            let rows = item.expect("a file's rows");
+            assert_eq!(rows.len(), 1);
+            paths.push(rows[0].path.clone());
+        }
+        paths.sort();
+        assert_eq!(paths, ["a.txt", "b.md"]);
+
+        let missing = dir.path().join("missing");
+        let mut rx = parse_source_stream(missing.to_str().unwrap(), &ParseOptions::default());
+        assert!(rx.recv().await.expect("an item").is_err());
+        assert!(rx.recv().await.is_none());
+    }
+
     #[test]
     fn glob_match_basics() {
         assert!(glob_match("*.pdf", "a.pdf"));
