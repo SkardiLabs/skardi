@@ -928,9 +928,11 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
             // lock until commit). Statements are built as batches arrive
             // (unsupported input is refused before anything is opened) and
             // sent in one short transaction, as the SQLite insert does. A
-            // document chunk (at most 64 MiB of files) stays far below the
-            // bound; a larger generic insert begins once the bound is reached
-            // and streams the rest, so its memory stays bounded.
+            // document chunk (at most 64 MiB of files) normally stays below
+            // the bound, but extracted text can outgrow its source (an xlsx or
+            // docx is a ZIP); an input that reaches the bound begins there and
+            // streams the rest, logging that it did, so memory stays bounded.
+            let bound = insert_buffer_bytes();
             let mut pending: Vec<String> = Vec::new();
             let mut pending_bytes = 0usize;
             let mut tx: Option<Transaction<'static, Postgres>> = None;
@@ -946,8 +948,19 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
                     let insert_sql = build_insert_sql(&table_ref, &filtered_batch)?;
                     pending_bytes += insert_sql.len();
                     pending.push(insert_sql);
-                    if pending_bytes >= INSERT_BUFFER_BYTES {
+                    if pending_bytes >= bound {
                         if tx.is_none() {
+                            // Once per insert. Extracted text can outgrow its
+                            // source (an xlsx or docx is a ZIP), so even a
+                            // document chunk can get here.
+                            tracing::warn!(
+                                table = %table_ref,
+                                bound,
+                                held_bytes = pending_bytes,
+                                "postgres insert: its statements passed the buffer bound before \
+                                 its input ended; the transaction is open while the rest is read \
+                                 (raise {INSERT_BUFFER_BYTES_ENV} to keep it closed)"
+                            );
                             tx = Some(begin_insert(&pool, &table_ref, op).await?);
                         }
                         let open = tx.as_mut().expect("the transaction was begun above");
@@ -983,12 +996,44 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
 }
 
 /// How many bytes of INSERT statements an insert holds before it begins its
-/// transaction (see `SqlxPostgresInsertExec::execute`).
-#[cfg(not(test))]
-const INSERT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
-/// Small in tests, so one can cross it.
-#[cfg(test)]
-const INSERT_BUFFER_BYTES: usize = 4 * 1024;
+/// transaction (see `SqlxPostgresInsertExec::execute`), when
+/// [`INSERT_BUFFER_BYTES_ENV`] does not say otherwise.
+pub const DEFAULT_INSERT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Engine setting for the bound above, in bytes. A host with more memory per
+/// insert (an ETL worker with a 3Gi limit) can raise it if the warning the
+/// insert logs on crossing it shows up.
+pub const INSERT_BUFFER_BYTES_ENV: &str = "SKARDI_POSTGRES_INSERT_BUFFER_BYTES";
+
+static INSERT_BUFFER_BYTES: LazyLock<usize> = LazyLock::new(|| {
+    insert_buffer_bytes_from(std::env::var(INSERT_BUFFER_BYTES_ENV).ok().as_deref())
+});
+
+/// The bound from the setting's raw value: a positive byte count, or the
+/// default (with a warning naming the bad value).
+fn insert_buffer_bytes_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") => DEFAULT_INSERT_BUFFER_BYTES,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(bytes) if bytes > 0 => bytes,
+            _ => {
+                tracing::warn!(
+                    "{INSERT_BUFFER_BYTES_ENV}={raw:?} is not a positive byte count; using {DEFAULT_INSERT_BUFFER_BYTES}"
+                );
+                DEFAULT_INSERT_BUFFER_BYTES
+            }
+        },
+    }
+}
+
+/// The bound in force: small in tests, so one can cross it.
+fn insert_buffer_bytes() -> usize {
+    if cfg!(test) {
+        4 * 1024
+    } else {
+        *INSERT_BUFFER_BYTES
+    }
+}
 
 /// Send and drop the pending statements inside `tx`.
 async fn send_inserts(
@@ -3875,8 +3920,27 @@ mod tests {
         assert_eq!(pool.size(), 0, "no connection while the input is pending");
     }
 
+    /// The setting: a positive byte count, else the default.
+    #[test]
+    fn the_insert_buffer_bound_is_configurable() {
+        assert_eq!(insert_buffer_bytes_from(None), DEFAULT_INSERT_BUFFER_BYTES);
+        assert_eq!(
+            insert_buffer_bytes_from(Some(" ")),
+            DEFAULT_INSERT_BUFFER_BYTES
+        );
+        assert_eq!(insert_buffer_bytes_from(Some("536870912")), 536_870_912);
+        assert_eq!(
+            insert_buffer_bytes_from(Some("0")),
+            DEFAULT_INSERT_BUFFER_BYTES
+        );
+        assert_eq!(
+            insert_buffer_bytes_from(Some("lots")),
+            DEFAULT_INSERT_BUFFER_BYTES
+        );
+    }
+
     /// The buffer is bounded: an input whose statements pass
-    /// `INSERT_BUFFER_BYTES` begins (here: fails to, at once) without waiting
+    /// the insert buffer bound begins (here: fails to, at once) without waiting
     /// for the rest of its input, so a large generic insert never holds all
     /// of its statements in memory.
     #[tokio::test]
