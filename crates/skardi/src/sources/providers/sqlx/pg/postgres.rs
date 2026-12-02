@@ -1503,6 +1503,7 @@ mod tests {
     use secrecy::ExposeSecret;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::{Mutex, RwLock};
+    use tokio::sync::oneshot;
 
     // ─── build_sqlx_connection_url tests ────────────────────────────────
 
@@ -3737,12 +3738,12 @@ mod tests {
     struct GatedExec {
         first: Option<RecordBatch>,
         batch: RecordBatch,
-        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
         properties: Arc<PlanProperties>,
     }
 
     impl GatedExec {
-        fn new(batch: RecordBatch, gate: tokio::sync::oneshot::Receiver<()>) -> Self {
+        fn new(batch: RecordBatch, gate: oneshot::Receiver<()>) -> Self {
             let properties = PlanProperties::new(
                 EquivalenceProperties::new(batch.schema()),
                 Partitioning::UnknownPartitioning(1),
@@ -3757,11 +3758,7 @@ mod tests {
             }
         }
 
-        fn after(
-            first: RecordBatch,
-            batch: RecordBatch,
-            gate: tokio::sync::oneshot::Receiver<()>,
-        ) -> Self {
+        fn after(first: RecordBatch, batch: RecordBatch, gate: oneshot::Receiver<()>) -> Self {
             Self {
                 first: Some(first),
                 ..Self::new(batch, gate)
@@ -3847,7 +3844,7 @@ mod tests {
     /// like a real scan.
     #[test]
     fn the_gated_input_is_a_leaf_plan() {
-        let (_open, gate) = tokio::sync::oneshot::channel();
+        let (_open, gate) = oneshot::channel();
         let input = Arc::new(GatedExec::new(one_id_batch(1), gate));
         assert_eq!(input.name(), "GatedExec");
         assert!(input.children().is_empty());
@@ -3868,7 +3865,7 @@ mod tests {
     #[tokio::test]
     async fn an_insert_over_a_pending_input_opens_no_transaction() {
         let pool = unreachable_pool();
-        let (_open_gate, gate) = tokio::sync::oneshot::channel();
+        let (_open_gate, gate) = oneshot::channel();
         let input = Arc::new(GatedExec::new(one_id_batch(1), gate));
         let writer = SqlxPostgresInsertExec::new(
             Arc::new(pool.clone()),
@@ -3900,7 +3897,7 @@ mod tests {
     #[tokio::test]
     async fn an_insert_whose_input_yields_then_waits_opens_no_transaction() {
         let pool = unreachable_pool();
-        let (_open_gate, gate) = tokio::sync::oneshot::channel();
+        let (_open_gate, gate) = oneshot::channel();
         let input = Arc::new(GatedExec::after(one_id_batch(1), one_id_batch(2), gate));
         let writer = SqlxPostgresInsertExec::new(
             Arc::new(pool.clone()),
@@ -3952,7 +3949,7 @@ mod tests {
             vec![Arc::new(Int64Array::from_iter_values(0..2000))],
         )
         .unwrap();
-        let (_open_gate, gate) = tokio::sync::oneshot::channel();
+        let (_open_gate, gate) = oneshot::channel();
         let writer = SqlxPostgresInsertExec::new(
             Arc::new(pool),
             TableReference::partial("public", "never_written"),
@@ -4048,7 +4045,7 @@ mod tests {
             PgPool::connect_lazy(&format!("{base}&application_name={application_name}"))
                 .expect("writer pool");
 
-        let (open_gate, gate) = tokio::sync::oneshot::channel();
+        let (open_gate, gate) = oneshot::channel();
         let writer = SqlxPostgresInsertExec::new(
             Arc::new(writer_pool.clone()),
             TableReference::partial("public", table.as_str()),

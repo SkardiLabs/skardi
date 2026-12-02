@@ -18,7 +18,7 @@ use std::thread;
 #[cfg(test)]
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow};
 use liteparse::config::ImageMode as LpImageMode;
 use liteparse::types::PdfInput;
 use liteparse::{LiteParse, LiteParseConfig, OutputFormat};
@@ -660,6 +660,7 @@ pub fn parse_source(root: &str, opts: &ParseOptions) -> Result<Vec<ParsedPage>> 
                     &opts,
                     &ScanHooks::default(),
                     &|| ScanControl::Go,
+                    None,
                     &mut |mut file_rows| {
                         rows.append(&mut file_rows);
                         FileSink::Continue
@@ -722,9 +723,30 @@ pub(super) struct ScanHooks {
     /// such as every image write failing.
     #[cfg(test)]
     pub(super) fail_at_end: bool,
+    /// Wait this long before listing the source, standing in for a slow
+    /// listing of a large prefix.
+    #[cfg(test)]
+    pub(super) listing_delay: Option<Duration>,
+    /// Incremented when the source listing completes.
+    #[cfg(test)]
+    pub(super) listings_done: Option<Arc<AtomicUsize>>,
 }
 
 impl ScanHooks {
+    async fn before_listing(&self) {
+        #[cfg(test)]
+        if let Some(delay) = self.listing_delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    fn listing_done(&self) {
+        #[cfg(test)]
+        if let Some(counter) = &self.listings_done {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     fn end_of_scan(&self) -> Result<()> {
         #[cfg(test)]
         if self.fail_at_end {
@@ -781,7 +803,7 @@ thread_local! {
 }
 
 /// What a parse thread's panic says: its message and the file in hand.
-fn panic_report(payload: &(dyn Any + Send)) -> anyhow::Error {
+fn panic_report(payload: &(dyn Any + Send)) -> Error {
     let message = payload
         .downcast_ref::<&str>()
         .map(|message| (*message).to_string())
@@ -814,13 +836,20 @@ pub(super) fn spawn_parse_thread(root: &str, opts: &ParseOptions, hooks: ScanHoo
                 }
             };
             let body = AssertUnwindSafe(|| {
-                parse_source_blocking(&root, &opts, &hooks, &control, &mut |file_rows| {
-                    // `blocking_send` fails only when the receiver is gone.
-                    match tx.blocking_send(Ok(file_rows)) {
-                        Ok(()) => FileSink::Continue,
-                        Err(_) => FileSink::Stop,
-                    }
-                })
+                parse_source_blocking(
+                    &root,
+                    &opts,
+                    &hooks,
+                    &control,
+                    Some(&tx),
+                    &mut |file_rows| {
+                        // `blocking_send` fails only when the receiver is gone.
+                        match tx.blocking_send(Ok(file_rows)) {
+                            Ok(()) => FileSink::Continue,
+                            Err(_) => FileSink::Stop,
+                        }
+                    },
+                )
             });
             let outcome = match catch_unwind(body) {
                 Ok(Ok(())) => return,
@@ -849,6 +878,7 @@ fn parse_source_blocking(
     opts: &ParseOptions,
     hooks: &ScanHooks,
     control: &dyn Fn() -> ScanControl,
+    consumer: Option<&mpsc::Sender<FileRowsResult>>,
     sink: &mut dyn FnMut(Vec<ParsedPage>) -> FileSink,
 ) -> Result<()> {
     let (read_store, prefix_loc) = BlobStore::resolve(root)
@@ -871,6 +901,7 @@ fn parse_source_blocking(
         opts,
         hooks,
         control,
+        consumer,
         sink,
     )
 }
@@ -894,6 +925,7 @@ fn scan_blocking(
         opts,
         &ScanHooks::default(),
         &|| ScanControl::Go,
+        None,
         &mut |mut file_rows| {
             rows.append(&mut file_rows);
             FileSink::Continue
@@ -921,6 +953,7 @@ fn scan_each(
     opts: &ParseOptions,
     hooks: &ScanHooks,
     control: &dyn Fn() -> ScanControl,
+    consumer: Option<&mpsc::Sender<FileRowsResult>>,
     sink: &mut dyn FnMut(Vec<ParsedPage>) -> FileSink,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -928,7 +961,29 @@ fn scan_each(
         .build()
         .context("failed to build tokio runtime for documents parse")?;
 
-    let entries = runtime.block_on(list_docs(read_store, prefix_loc, opts, image_base))?;
+    // The listing of a large prefix can take a while: a consumer that leaves
+    // meanwhile ends it, through the channel's own close signal.
+    let listed = runtime.block_on(async {
+        let listing = async {
+            hooks.before_listing().await;
+            list_docs(read_store, prefix_loc, opts, image_base).await
+        };
+        let abandoned = async {
+            match consumer {
+                Some(consumer) => consumer.closed().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            listed = listing => Some(listed),
+            () = abandoned => None,
+        }
+    });
+    let Some(entries) = listed else {
+        return Ok(());
+    };
+    let entries = entries?;
+    hooks.listing_done();
     let total = entries.len();
 
     let mut ok_files = 0usize;
@@ -1337,7 +1392,7 @@ mod tests {
     async fn parse_source_stream_yields_each_file_then_closes() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["a.txt", "b.md"] {
-            std::fs::write(dir.path().join(name), format!("text of {name}")).unwrap();
+            fs::write(dir.path().join(name), format!("text of {name}")).unwrap();
         }
         let mut rx = parse_source_stream(dir.path().to_str().unwrap(), &ParseOptions::default());
         let mut paths = Vec::new();

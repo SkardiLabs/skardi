@@ -415,6 +415,8 @@ mod tests {
 
     // ─── The scan streams per file, off the async workers ──────────────
 
+    use std::fs;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -425,7 +427,7 @@ mod tests {
     fn text_files(n: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         for i in 0..n {
-            std::fs::write(
+            fs::write(
                 dir.path().join(format!("file-{i:02}.txt")),
                 format!("text {i}"),
             )
@@ -434,11 +436,7 @@ mod tests {
         dir
     }
 
-    fn scan_exec(
-        root: &std::path::Path,
-        hooks: ScanHooks,
-        limit: Option<usize>,
-    ) -> DocumentsScanExec {
+    fn scan_exec(root: &Path, hooks: ScanHooks, limit: Option<usize>) -> DocumentsScanExec {
         let schema = DocumentsTable::full_schema();
         let projection: Vec<usize> = (0..schema.fields().len()).collect();
         let properties = PlanProperties::new(
@@ -591,7 +589,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         for i in 0..8 {
             // Empty text: no row unless `retain_empty_text`.
-            std::fs::write(dir.path().join(format!("empty-{i}.txt")), "").expect("write");
+            fs::write(dir.path().join(format!("empty-{i}.txt")), "").expect("write");
         }
         let started = Arc::new(AtomicUsize::new(0));
         let exec = scan_exec(dir.path(), slow(100, &started), None);
@@ -626,6 +624,36 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(started.load(Ordering::SeqCst), 0);
         assert!(exec.execute(1, Arc::new(TaskContext::default())).is_err());
+    }
+
+    /// A consumer that leaves while the source is still being listed ends
+    /// the listing there (Codex review on #333): a large prefix is not walked
+    /// to its end for nobody.
+    #[tokio::test]
+    async fn dropping_the_stream_during_the_listing_ends_it() {
+        let dir = text_files(3);
+        let listed = Arc::new(AtomicUsize::new(0));
+        let hooks = ScanHooks {
+            listing_delay: Some(Duration::from_millis(500)),
+            listings_done: Some(listed.clone()),
+            ..ScanHooks::default()
+        };
+        let exec = scan_exec(dir.path(), hooks, None);
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.next())
+                .await
+                .is_err()
+        );
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(
+            listed.load(Ordering::SeqCst),
+            0,
+            "the listing ran on after the drop"
+        );
     }
 
     /// A scan that fails as a whole (here: a root that does not exist) ends
