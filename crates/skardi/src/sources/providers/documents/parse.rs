@@ -23,6 +23,7 @@ use anyhow::{Context, Error, Result, anyhow};
 use liteparse::config::ImageMode as LpImageMode;
 use liteparse::types::PdfInput;
 use liteparse::{LiteParse, LiteParseConfig, OutputFormat};
+use tokio::select;
 use tokio::sync::mpsc;
 #[cfg(test)]
 use tokio::time;
@@ -977,7 +978,7 @@ fn scan_each(
                 None => pending::<()>().await,
             }
         };
-        tokio::select! {
+        select! {
             listed = listing => Some(listed),
             () = abandoned => None,
         }
