@@ -6,6 +6,10 @@ Copied verbatim from SkardiLabs/skardi-cloud,
 after the share answer gained the record's `version` and a confirmed share
 its `if_version` (SkardiLabs/skardi-cloud#1658), and after the warning began
 listing the sources the memory cites (SkardiLabs/skardi-cloud#1671).
+`recall_response.json` and `list_response.json` were copied again at
+`1ca5615ce` (branch `feat/recall-provenance`, 2026-12-01), when recall gained
+`created_at`, `shared_at`, `saved_in_session` and `author_name`, and the list
+`author_name`.
 
 They are the request and response JSON of every member memory route, and
 skardi-cloud checks them against its own types (`memory/api.rs`). This crate

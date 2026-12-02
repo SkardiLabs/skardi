@@ -18,7 +18,8 @@
       "goal": "Move billing to v2",
       "status": "Blocked on the price table",
       "version": 9,
-      "updated_at": "2026-11-02T17:00:00Z"
+      "updated_at": "2026-11-02T17:00:00Z",
+      "author_name": "Bo Chen"
     }
   ],
   "total": 2,
