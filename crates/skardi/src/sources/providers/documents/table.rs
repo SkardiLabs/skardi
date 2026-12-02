@@ -15,7 +15,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
-use datafusion::error::DataFusionError;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -207,7 +207,7 @@ fn build_batch(
     schema: &SchemaRef,
     projection: &[usize],
     rows: &[ParsedPage],
-) -> datafusion::common::Result<RecordBatch> {
+) -> DataFusionResult<RecordBatch> {
     let arrays: Vec<ArrayRef> = projection
         .iter()
         .map(|&col_idx| build_column(col_idx, rows))
