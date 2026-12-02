@@ -340,6 +340,14 @@ pub fn session_of(flag: Option<String>) -> Result<String, AgentError> {
     Ok(session)
 }
 
+/// Whether this run was given its session (`--session` or
+/// `$SKARDI_SESSION_ID`) rather than a fresh id made up for it. Only a given
+/// session says anything about where a memory was saved: a fresh id matches
+/// nothing, so comparing against it would call every save another session's.
+pub fn session_given(flag: &Option<String>) -> bool {
+    flag_or_env(flag.clone(), "SKARDI_SESSION_ID").is_some()
+}
+
 /// The session is also the ledger header, so it obeys that header's rules as
 /// well as the save's length.
 fn check_session(session: &str) -> Result<(), AgentError> {
@@ -390,6 +398,8 @@ pub struct Memory {
     workspace_header: HeaderValue,
     auth: HeaderValue,
     session: Option<HeaderValue>,
+    /// Whether `session` was given to the run rather than made up for it.
+    session_given: bool,
     purpose: Option<HeaderValue>,
     /// Repeated in every `next` hint as `--workspace`, when this run named
     /// a workspace other than the context's.
@@ -422,10 +432,23 @@ enum Route {
 }
 
 impl Memory {
-    /// The session this run is labelled with, when it has one: what a recall
-    /// compares a memory's `saved_in_session` with.
+    /// The session this run was given, when it was given one: what a recall
+    /// compares a memory's `saved_in_session` with. `None` for a session made
+    /// up for the run ([`Self::with_generated_session`]), which still labels
+    /// the calls but says nothing about where a memory was saved.
     fn session_id(&self) -> Option<&str> {
+        if !self.session_given {
+            return None;
+        }
         self.session.as_ref().and_then(|v| v.to_str().ok())
+    }
+
+    /// This run's session is a fresh id made up for it, not one it was given
+    /// ([`session_given`]): recall and status then say nothing about which
+    /// session saved one's own memory.
+    pub fn with_generated_session(mut self) -> Self {
+        self.session_given = false;
+        self
     }
 
     /// `session` and `purpose` label the call in the workspace's query
@@ -493,6 +516,7 @@ impl Memory {
             workspace_header,
             auth,
             session: header("--session", session)?,
+            session_given: true,
             purpose: header("--purpose", purpose)?,
             workspace_flag: workspace_flag.map(str::to_string),
             context_flag: None,
@@ -3272,6 +3296,30 @@ mod tests {
         assert!(check_session(&fresh).is_ok(), "{fresh}");
         let err = session_of(Some("a,b".to_string())).unwrap_err();
         assert_eq!((err.exit, err.code()), (EXIT_USAGE, "invalid_session"));
+        assert!(session_given(&Some("hook-7".to_string())));
+    }
+
+    /// With no session given, the run's fresh id is no evidence: recall says
+    /// nothing about which session saved one's own memory, rather than
+    /// calling every save another session's.
+    #[tokio::test]
+    async fn a_made_up_session_says_nothing_about_where_a_memory_was_saved() {
+        let server = MockServer::start().await;
+        answer(
+            &server,
+            "GET",
+            ANCHOR_PATH,
+            200,
+            fixture("recall_response.json"),
+        )
+        .await;
+        let generated = memory(&server).with_generated_session();
+        let text = recall(&generated, ANCHOR).await.unwrap().sentence;
+        assert!(
+            text.contains("yours (private), version 4, saved by claude-code at 2026-11-08T10:30:00Z, first saved"),
+            "{text}"
+        );
+        assert!(!text.contains("session"), "{text}");
     }
 
     /// A workspace the header cannot carry is the user's or the config's

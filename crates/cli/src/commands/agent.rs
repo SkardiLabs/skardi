@@ -522,6 +522,8 @@ pub async fn execute_memory(
     let target = target?;
     // One session for the whole run: every call's ledger header and a save's
     // label name the same one, the flag's, the environment's or a fresh id.
+    // Only a given one is compared with where a memory was saved.
+    let session_given = memory::session_given(&session);
     let session = Some(memory::session_of(session)?);
     let connect = |target: &Target| {
         Memory::new(
@@ -530,6 +532,13 @@ pub async fn execute_memory(
             purpose.as_deref(),
             workspace.as_deref(),
         )
+        .map(|m| {
+            if session_given {
+                m
+            } else {
+                m.with_generated_session()
+            }
+        })
     };
     let anchor = |raw: &str| memory::anchor_arg(raw);
     match cmd {
