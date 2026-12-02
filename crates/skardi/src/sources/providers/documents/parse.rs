@@ -5,6 +5,8 @@
 //! only by the `DocumentsTable` provider; `llm_extract` (a separate primitive)
 //! consumes the source's output through SQL, not this module.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -773,6 +775,24 @@ pub(super) struct ParseStream {
     pub(super) finish: Arc<AtomicBool>,
 }
 
+thread_local! {
+    /// The file the scan loop on this thread is parsing, for a panic report.
+    static CURRENT_FILE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// What a parse thread's panic says: its message and the file in hand.
+fn panic_report(payload: &(dyn Any + Send)) -> anyhow::Error {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string());
+    match CURRENT_FILE.with(|current| current.borrow().clone()) {
+        Some(file) => anyhow!("documents parse thread panicked while parsing {file}: {message}"),
+        None => anyhow!("documents parse thread panicked: {message}"),
+    }
+}
+
 pub(super) fn spawn_parse_thread(root: &str, opts: &ParseOptions, hooks: ScanHooks) -> ParseStream {
     let (tx, rx) = mpsc::channel::<FileRowsResult>(1);
     let finish = Arc::new(AtomicBool::new(false));
@@ -805,7 +825,7 @@ pub(super) fn spawn_parse_thread(root: &str, opts: &ParseOptions, hooks: ScanHoo
             let outcome = match catch_unwind(body) {
                 Ok(Ok(())) => return,
                 Ok(Err(e)) => e,
-                Err(_) => anyhow!("documents parse thread panicked"),
+                Err(payload) => panic_report(payload.as_ref()),
             };
             // The receiver may already be gone; then nobody needs the error.
             let _ = tx.blocking_send(Err(outcome));
@@ -926,6 +946,7 @@ fn scan_each(
             ScanControl::Finish => break,
             ScanControl::Abandon => return Ok(()),
         }
+        CURRENT_FILE.with(|current| *current.borrow_mut() = Some(rel_path.clone()));
         hooks.file_started();
         let bytes = match runtime.block_on(read_store.get(&loc, ReadOptions::follow())) {
             Ok(b) => b,

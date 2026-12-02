@@ -668,6 +668,11 @@ mod tests {
             .await
             .expect("an item")
             .expect_err("a panic must surface");
-        assert!(error.to_string().contains("panicked"), "{error}");
+        let error = error.to_string();
+        assert!(error.contains("panicked while parsing file-"), "{error}");
+        assert!(
+            error.contains("parser crash"),
+            "the panic message is kept: {error}"
+        );
     }
 }

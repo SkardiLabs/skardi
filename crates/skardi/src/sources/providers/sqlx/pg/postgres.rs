@@ -918,49 +918,48 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
         let future = async move {
             let mut total_rows: u64 = 0;
 
-            // The transaction begins when the first non-empty batch arrives,
-            // not before the input is pulled. The input may be slow (a
-            // document scan runs OCR file by file); a transaction opened
-            // before it would sit `idle in transaction` across the whole
-            // wait, holding a pooled connection and any lock the destination
-            // takes on write.
-            let mut tx: Option<Transaction<'static, Postgres>> = None;
-
-            // Collect and insert batches from all input partitions
+            // The whole input is drained before the transaction begins. The
+            // input may be slow: a document scan yields one batch per file
+            // and runs OCR between them. A transaction begun at the first
+            // batch would sit `idle in transaction` through every later
+            // file's parse, holding a pooled connection and any lock the
+            // destination takes on its first write (skardi-cloud's corpus
+            // trigger takes a per-table advisory lock until commit). So the
+            // statements are built first (which also refuses unsupported
+            // input before anything is opened) and only then sent in one
+            // short transaction, as the SQLite insert does. The cost is that
+            // one insert's statements are in memory together: bounded by the
+            // input, which for a document chunk is the text of at most 64 MiB
+            // of files.
+            let mut statements: Vec<String> = Vec::new();
             for mut input_stream in input_streams {
                 while let Some(batch_result) = input_stream.next().await {
                     let batch = batch_result?;
                     if batch.num_rows() == 0 {
                         continue;
                     }
-
                     // Project out auto-generated columns
                     let filtered_batch = filter_batch_columns(&batch, &auto_gen_cols)?;
-                    let num_rows = filtered_batch.num_rows() as u64;
+                    total_rows += filtered_batch.num_rows() as u64;
+                    statements.push(build_insert_sql(&table_ref, &filtered_batch)?);
+                }
+            }
 
-                    let insert_sql = build_insert_sql(&table_ref, &filtered_batch)?;
-
-                    if tx.is_none() {
-                        tx = Some(begin_insert(&pool, &table_ref, op).await?);
-                    }
-                    let open = tx.as_mut().expect("the transaction was begun above");
-
-                    // Execute via sqlx within the transaction
-                    sqlx::query(&insert_sql)
+            // An append with no rows touches nothing and opens no
+            // transaction; an overwrite with no rows still empties the table.
+            let mut tx: Option<Transaction<'static, Postgres>> = None;
+            if !statements.is_empty() || matches!(op, InsertOp::Overwrite) {
+                tx = Some(begin_insert(&pool, &table_ref, op).await?);
+            }
+            if let Some(open) = tx.as_mut() {
+                for insert_sql in &statements {
+                    sqlx::query(insert_sql)
                         .execute(&mut **open)
                         .await
                         .map_err(|e| {
                             DataFusionError::Execution(format!("Failed to execute INSERT: {e}"))
                         })?;
-
-                    total_rows += num_rows;
                 }
-            }
-
-            // An overwrite with no rows still empties the table; an append
-            // with no rows touches nothing and opens no transaction.
-            if tx.is_none() && matches!(op, InsertOp::Overwrite) {
-                tx = Some(begin_insert(&pool, &table_ref, op).await?);
             }
             if let Some(tx) = tx {
                 tx.commit().await.map_err(|e| {
@@ -3658,12 +3657,14 @@ mod tests {
         );
     }
 
-    // ─── INSERT opens its transaction at the first batch ───────────────
+    // ─── INSERT opens its transaction only once its input is drained ───
 
-    /// An input whose single partition yields `batch` only once `gate` fires;
-    /// with the gate never fired it stays pending, like a document scan in
-    /// the middle of a long OCR stretch.
+    /// An input whose single partition yields `first` at once (when given),
+    /// then `batch` only once `gate` fires; with the gate never fired it stays
+    /// pending, like a document scan in the middle of a long OCR stretch
+    /// after its first file.
     struct GatedExec {
+        first: Option<RecordBatch>,
         batch: RecordBatch,
         gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         properties: Arc<PlanProperties>,
@@ -3678,9 +3679,21 @@ mod tests {
                 Boundedness::Bounded,
             );
             Self {
+                first: None,
                 batch,
                 gate: Mutex::new(Some(gate)),
                 properties: Arc::new(properties),
+            }
+        }
+
+        fn after(
+            first: RecordBatch,
+            batch: RecordBatch,
+            gate: tokio::sync::oneshot::Receiver<()>,
+        ) -> Self {
+            Self {
+                first: Some(first),
+                ..Self::new(batch, gate)
             }
         }
     }
@@ -3737,6 +3750,7 @@ mod tests {
                 let _ = gate.await;
                 Ok(batch)
             });
+            let output = stream::iter(self.first.clone().map(Ok)).chain(output);
             Ok(Box::pin(RecordBatchStreamAdapter::new(
                 self.batch.schema(),
                 output,
@@ -3807,6 +3821,34 @@ mod tests {
         );
     }
 
+    /// The first batch is not a reason to begin either: a document scan
+    /// yields a batch per file and parses the next file after it. Begun at
+    /// the first batch, the transaction (and the destination's write lock)
+    /// would be held through every later file's OCR. Against this pool a
+    /// begin fails within 50 ms, so the insert would have ended at once.
+    #[tokio::test]
+    async fn an_insert_whose_input_yields_then_waits_opens_no_transaction() {
+        let pool = unreachable_pool();
+        let (_open_gate, gate) = tokio::sync::oneshot::channel();
+        let input = Arc::new(GatedExec::after(one_id_batch(1), one_id_batch(2), gate));
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool.clone()),
+            TableReference::partial("public", "never_written"),
+            vec![],
+            input,
+            InsertOp::Append,
+        );
+        let ctx = SessionContext::new();
+        let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
+        let waited = tokio::time::timeout(Duration::from_millis(300), output.next()).await;
+        assert!(
+            waited.is_err(),
+            "the insert began after the first batch: {:?}",
+            waited.map(|item| item.map(|r| r.map(|b| b.num_rows())))
+        );
+        assert_eq!(pool.size(), 0, "no connection while the input is pending");
+    }
+
     /// An append over an input with no rows touches nothing: no transaction,
     /// a count of zero. Before this fix it began and committed an empty
     /// transaction, which against this pool was an error.
@@ -3858,9 +3900,9 @@ mod tests {
         );
     }
 
-    /// Live: while the input is pending the server shows no session of this
-    /// insert at all, so none `idle in transaction`; once the input yields,
-    /// the row is inserted and committed.
+    /// Live: after the input's first batch and while it is pending, the
+    /// server shows no session of this insert at all, so none `idle in
+    /// transaction`; once the input ends, both rows are committed.
     #[tokio::test]
     #[ignore]
     async fn live_no_session_is_idle_in_transaction_while_the_input_is_pending() {
@@ -3887,7 +3929,7 @@ mod tests {
             Arc::new(writer_pool.clone()),
             TableReference::partial("public", table.as_str()),
             vec![],
-            Arc::new(GatedExec::new(one_id_batch(42), gate)),
+            Arc::new(GatedExec::after(one_id_batch(41), one_id_batch(42), gate)),
             InsertOp::Append,
         );
         let ctx = SessionContext::new();
@@ -3919,14 +3961,14 @@ mod tests {
             .downcast_ref::<UInt64Array>()
             .unwrap()
             .value(0);
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         let stored: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM public.{table} WHERE id = 42"
+            "SELECT count(*) FROM public.{table} WHERE id IN (41, 42)"
         ))
         .fetch_one(&admin)
         .await
         .unwrap();
-        assert_eq!(stored, 1);
+        assert_eq!(stored, 2);
         writer_pool.close().await;
         sqlx::raw_sql(&format!("DROP TABLE public.{table}"))
             .execute(&admin)
