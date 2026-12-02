@@ -2,8 +2,8 @@ use super::dialect::GovernedPostgresDialect;
 use super::pool_cache::{PoolKey, SharedPools};
 use crate::sources::DataSourceType;
 use crate::sources::hierarchy::{
-    CONNECT_TIMEOUT, HierarchyLevel, SourceLabel, build_catalog, parse_allowed_schemas,
-    retry_with_timeout_budget,
+    CONNECT_TIMEOUT, HierarchyLevel, MAX_RETRIES, SourceLabel, build_catalog,
+    parse_allowed_schemas, retry_with_timeout_budget,
 };
 use crate::sources::providers::sqlx::pg::knn_table_function::{PgKnnEntry, fetch_table_columns};
 use crate::sources::providers::{CountSafeTable, DatasetEntry, DatasetRegistry};
@@ -150,11 +150,14 @@ async fn init_postgres_pools(
     let init_timeout = settings.init_timeout.unwrap_or(CONNECT_TIMEOUT);
     let mut pool_params = parse_connection_params(connection_string, options)?;
     let key = pool_key(&pool_params, read_write);
+    // Waiting for another registration that is creating the same pool is
+    // bounded by what creating it ourselves could have taken.
+    let wait = init_timeout * MAX_RETRIES;
     pool_params.remove("write_connection_pool_size");
     pool_params.remove("write_connection_idle_timeout_seconds");
     pool_params.remove("connection_init_timeout_seconds");
     let read_pool = READ_POOLS
-        .get_or_create(key.clone(), || {
+        .get_or_create(key.clone(), wait, || {
             retry_with_timeout_budget(label, "read pool creation", init_timeout, || async {
                 PostgresConnectionPool::new(pool_params.clone())
                     .await
@@ -173,7 +176,7 @@ async fn init_postgres_pools(
     // custom types), and reused for writes and KNN registry population when applicable.
     let sqlx_url = build_sqlx_connection_url(connection_string, options)?;
     let sqlx_pool = SQLX_POOLS
-        .get_or_create(key, || {
+        .get_or_create(key, wait, || {
             retry_with_timeout_budget(label, "sqlx pool creation", init_timeout, || async {
                 settings
                     .sqlx_options()
@@ -188,16 +191,31 @@ async fn init_postgres_pools(
     Ok((read_pool, sqlx_pool, settings.init_timeout))
 }
 
-/// The sharing key for a source's pools: every resolved connection parameter
-/// plus the access mode. The initialization budget only bounds how long
-/// construction may take and does not change what a connection can do, so it
-/// does not split a target.
+/// Defaults filled in before keying, so that spelling a default out (for
+/// example `:5432`, or `connection_pool_size=10`) does not split a target from
+/// sources that leave it implicit. Each matches what both pools use when the
+/// parameter is absent: PostgreSQL's port, the bb8 and sqlx pool maximum, and
+/// [`DEFAULT_WRITE_IDLE_TIMEOUT`]. The host is not defaulted: the read pool and
+/// the sqlx pool resolve a missing host differently, so it stays as written.
+const POOL_KEY_DEFAULTS: &[(&str, &str)] = &[
+    ("port", "5432"),
+    ("connection_pool_size", "10"),
+    ("write_connection_pool_size", "10"),
+    ("write_connection_idle_timeout_seconds", "60"),
+];
+
+/// The sharing key for a source's pools: every resolved connection parameter,
+/// with defaults made explicit, plus the access mode. The initialization budget
+/// only bounds how long construction may take and does not change what a
+/// connection can do, so it does not split a target.
 fn pool_key(pool_params: &HashMap<String, SecretString>, read_write: bool) -> PoolKey {
-    PoolKey::new(
-        pool_params,
-        &["connection_init_timeout_seconds"],
-        read_write,
-    )
+    let mut effective = pool_params.clone();
+    for (name, default) in POOL_KEY_DEFAULTS {
+        effective
+            .entry(name.to_string())
+            .or_insert_with(|| SecretString::new(default.to_string().into_boxed_str()));
+    }
+    PoolKey::new(&effective, &["connection_init_timeout_seconds"], read_write)
 }
 
 /// Build a [`TableProvider`] for one table and optionally register it in the KNN registry.
@@ -1381,6 +1399,22 @@ mod tests {
             defaults.sqlx_options().get_acquire_timeout(),
             Duration::from_secs(30)
         );
+        // The pool key fills in these defaults; they must match the pools'.
+        let key_default = |name: &str| {
+            POOL_KEY_DEFAULTS
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.parse::<u64>().unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            key_default("write_connection_pool_size"),
+            u64::from(defaults.sqlx_options().get_max_connections())
+        );
+        assert_eq!(
+            key_default("write_connection_idle_timeout_seconds"),
+            DEFAULT_WRITE_IDLE_TIMEOUT.as_secs()
+        );
         assert_eq!(defaults.init_timeout, None);
         let configured = PostgresPoolSettings::parse(
             "postgres://localhost/db?connection_pool_size=2&write_connection_pool_size=2&write_connection_idle_timeout_seconds=15&connection_init_timeout_seconds=30",
@@ -1454,6 +1488,12 @@ mod tests {
             ),
             key_for(
                 "postgresql://db.internal:5432/app?sslmode=require&connection_init_timeout_seconds=30",
+                &with(&[("table", "okf_documents")]),
+                false,
+            ),
+            // Defaults spelled out are the same target as defaults left implicit.
+            key_for(
+                "postgresql://db.internal/app?sslmode=require&connection_pool_size=10&write_connection_pool_size=10&write_connection_idle_timeout_seconds=60",
                 &with(&[("table", "okf_documents")]),
                 false,
             ),

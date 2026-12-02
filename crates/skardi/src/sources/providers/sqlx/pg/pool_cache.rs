@@ -7,12 +7,15 @@
 //! soon as the last source using it is dropped, so a removed source never pins
 //! connections.
 
+use anyhow::{Result, anyhow};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tokio::runtime::{Handle, Id as RuntimeId};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 
 /// Everything that decides what a pooled connection can do.
 ///
@@ -83,15 +86,20 @@ impl<P> Default for SharedPools<P> {
 impl<P> SharedPools<P> {
     /// Return the live pool for `key`, or build one with `create`.
     ///
-    /// A failed `create` caches nothing, so the next caller retries.
-    pub(crate) async fn get_or_create<F, Fut, E>(
+    /// A failed `create` caches nothing, so the next caller retries. Waiting
+    /// for another caller that is creating the same pool is bounded by `wait`:
+    /// the key leaves out the initialization budget, so the creator may be
+    /// working to a longer budget than this caller was given, and this caller
+    /// must not wait past its own.
+    pub(crate) async fn get_or_create<F, Fut>(
         &self,
         key: PoolKey,
+        wait: Duration,
         create: F,
-    ) -> Result<Arc<P>, E>
+    ) -> Result<Arc<P>>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<P, E>>,
+        Fut: Future<Output = Result<P>>,
     {
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
@@ -105,7 +113,12 @@ impl<P> SharedPools<P> {
             });
             Arc::clone(slots.entry(key).or_default())
         };
-        let mut pool = slot.lock().await;
+        let mut pool = timeout(wait, slot.lock()).await.map_err(|_| {
+            anyhow!(
+                "Timed out after {}s waiting for another registration to create the shared pool",
+                wait.as_secs()
+            )
+        })?;
         if let Some(existing) = pool.upgrade() {
             return Ok(existing);
         }
@@ -132,6 +145,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    const WAIT: Duration = Duration::from_secs(30);
+
     fn key(pairs: &[(&str, &str)], read_write: bool) -> PoolKey {
         let params = pairs
             .iter()
@@ -150,14 +165,14 @@ mod tests {
         let pools = SharedPools::<usize>::default();
         let counter = AtomicUsize::new(0);
         let created = &counter;
-        let make = || async move { Ok::<_, ()>(created.fetch_add(1, Ordering::SeqCst)) };
+        let make = || async move { Ok::<_, anyhow::Error>(created.fetch_add(1, Ordering::SeqCst)) };
         let target = [("host", "db"), ("db", "app"), ("user", "u")];
         let first = pools
-            .get_or_create(key(&target, false), make)
+            .get_or_create(key(&target, false), WAIT, make)
             .await
             .unwrap();
         let second = pools
-            .get_or_create(key(&target, false), make)
+            .get_or_create(key(&target, false), WAIT, make)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
@@ -169,7 +184,7 @@ mod tests {
         assert_eq!(pools.live_pools(), 0, "the cache must not pin the pool");
 
         pools
-            .get_or_create(key(&target, false), make)
+            .get_or_create(key(&target, false), WAIT, make)
             .await
             .unwrap();
         assert_eq!(
@@ -184,11 +199,13 @@ mod tests {
         let pools = SharedPools::<u8>::default();
         let target = [("host", "db")];
         let failed = pools
-            .get_or_create(key(&target, false), || async { Err::<u8, _>("refused") })
+            .get_or_create(key(&target, false), WAIT, || async {
+                Err(anyhow!("refused"))
+            })
             .await;
         assert!(failed.is_err());
         let pool = pools
-            .get_or_create(key(&target, false), || async { Ok::<_, &str>(7) })
+            .get_or_create(key(&target, false), WAIT, || async { Ok(7) })
             .await
             .unwrap();
         assert_eq!(*pool, 7);
@@ -203,7 +220,8 @@ mod tests {
                     &[("host", "db"), ("connection_init_timeout_seconds", "5")],
                     false,
                 ),
-                || async { Ok::<_, ()>(1) },
+                WAIT,
+                || async { Ok::<_, anyhow::Error>(1) },
             )
             .await
             .unwrap();
@@ -213,7 +231,8 @@ mod tests {
                     &[("host", "db"), ("connection_init_timeout_seconds", "30")],
                     false,
                 ),
-                || async { Ok::<_, ()>(2) },
+                WAIT,
+                || async { Ok::<_, anyhow::Error>(2) },
             )
             .await
             .unwrap();
@@ -226,11 +245,11 @@ mod tests {
         let counter = AtomicUsize::new(0);
         let created = &counter;
         let registrations = (0..32).map(|_| {
-            pools.get_or_create(key(&[("host", "db")], true), move || async move {
+            pools.get_or_create(key(&[("host", "db")], true), WAIT, move || async move {
                 // Hold the creation open so the other registrations pile up
                 // behind it instead of finding a finished pool.
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                Ok::<_, ()>(created.fetch_add(1, Ordering::SeqCst))
+                Ok::<_, anyhow::Error>(created.fetch_add(1, Ordering::SeqCst))
             })
         });
         let handed_out = join_all(registrations)
@@ -243,6 +262,35 @@ mod tests {
             handed_out
                 .iter()
                 .all(|pool| Arc::ptr_eq(pool, &handed_out[0]))
+        );
+    }
+
+    /// A caller waiting behind another caller's creation gives up at its own
+    /// budget instead of inheriting the creator's, and the creator still
+    /// finishes and caches the pool.
+    #[tokio::test]
+    async fn waiting_for_a_shared_pool_is_bounded_by_the_callers_budget() {
+        let pools = SharedPools::<u8>::default();
+        let target = [("host", "db")];
+        let slow_creator = pools.get_or_create(key(&target, false), WAIT, || async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(1)
+        });
+        let impatient = async {
+            // Let the creator take the slot first.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            pools
+                .get_or_create(key(&target, false), Duration::from_millis(50), || async {
+                    Ok(2)
+                })
+                .await
+        };
+        let (created, waited) = tokio::join!(slow_creator, impatient);
+        assert_eq!(*created.unwrap(), 1);
+        let error = waited.unwrap_err().to_string();
+        assert!(
+            error.contains("waiting for another registration"),
+            "{error}"
         );
     }
 }
