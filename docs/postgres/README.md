@@ -103,8 +103,12 @@ connection URL parameters (TLS, `application_name`, pool settings, ...) and
 access mode uses the same two pools, however many tables are registered on it.
 An engine with 50 single-table sources on one database therefore holds at most
 `connection_pool_size + write_connection_pool_size` connections to it, not 50
-times that. A pool closes when the last source using it is removed. Set the
-ceilings, idle timeout and initialization budget in the connection URL:
+times that. The read pool closes when its last source is removed; the sqlx pool
+keeps no idle connections (each closes after
+`write_connection_idle_timeout_seconds`), but the pool object itself stays for
+the life of the process, because the vector and full-text search registry keeps
+a reference to it. Set the ceilings, idle timeout and initialization budget in
+the connection URL:
 
 ```yaml
 connection_string: "postgres://localhost:5432/mydb?connection_pool_size=2&write_connection_pool_size=2&write_connection_idle_timeout_seconds=60&connection_init_timeout_seconds=30"
@@ -113,8 +117,8 @@ connection_string: "postgres://localhost:5432/mydb?connection_pool_size=2&write_
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `connection_pool_size` | 10 | Maximum read connections |
-| `write_connection_pool_size` | 10 | Maximum write and introspection connections |
-| `write_connection_idle_timeout_seconds` | 60 | How long an idle write or introspection connection is kept open, in seconds |
+| `write_connection_pool_size` | 10 | Maximum write, introspection and `pg_knn`/`pg_fts` connections |
+| `write_connection_idle_timeout_seconds` | 60 | How long an idle write, introspection or `pg_knn`/`pg_fts` connection is kept open, in seconds |
 | `connection_init_timeout_seconds` | 5 | Per-attempt pool construction and catalog introspection budget, in seconds |
 
 All values must be positive integers. These are ceilings, not numbers of

@@ -11,19 +11,45 @@ use anyhow::{Result, anyhow};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::runtime::{Handle, Id as RuntimeId};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
+/// Connection parameters whose values are credentials. They are kept as
+/// [`SecretString`] (zeroized on drop) and never handed out by the key.
+const SECRET_PARAMS: &[&str] = &["pass", "password"];
+
+/// A credential compared and hashed through its exposed value, so it can take
+/// part in a key without being stored as a plain `String`.
+#[derive(Clone)]
+struct KeySecret(SecretString);
+
+impl PartialEq for KeySecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.expose_secret() == other.0.expose_secret()
+    }
+}
+
+impl Eq for KeySecret {}
+
+impl Hash for KeySecret {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.expose_secret().hash(state);
+    }
+}
+
 /// Everything that decides what a pooled connection can do.
 ///
-/// `params` holds every connection parameter the pools are built from: host,
-/// port, database, user, password and every connection-string query parameter
-/// (`sslmode`, `sslrootcert`, `application_name`, `options`, pool sizes, ...).
-/// Two sources share a pool only when all of them are equal, so a different
-/// credential, TLS setting or session option always gets its own pool.
+/// `params` and `secrets` together hold every connection parameter the pools
+/// are built from: host, port, database, user, password and every
+/// connection-string query parameter (`sslmode`, `sslrootcert`,
+/// `application_name`, `options`, pool sizes, ...). Two sources share a pool
+/// only when all of them are equal, so a different credential, TLS setting or
+/// session option always gets its own pool. Credentials live only in
+/// `secrets`, as [`SecretString`]s.
 ///
 /// `read_write` separates read-only and read-write registrations. Connections
 /// are configured identically for both today (read-only is enforced by the
@@ -34,12 +60,14 @@ use tokio::time::timeout;
 /// `runtime` keeps pools on the Tokio runtime that created them: a pool's
 /// connection tasks live on that runtime and stop working once it shuts down.
 ///
-/// Deliberately not `Debug`: the key holds the password in clear text.
+/// Deliberately not `Debug`: the key holds the password, if only as a
+/// [`SecretString`].
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PoolKey {
     runtime: Option<RuntimeId>,
     read_write: bool,
     params: Vec<(String, String)>,
+    secrets: Vec<(String, KeySecret)>,
 }
 
 impl PoolKey {
@@ -51,20 +79,30 @@ impl PoolKey {
         ignore: &[&str],
         read_write: bool,
     ) -> Self {
-        let mut params: Vec<(String, String)> = params
-            .iter()
-            .filter(|(name, _)| !ignore.contains(&name.as_str()))
-            .map(|(name, value)| (name.clone(), value.expose_secret().to_string()))
-            .collect();
-        params.sort();
+        let mut plain = Vec::new();
+        let mut secrets = Vec::new();
+        for (name, value) in params {
+            if ignore.contains(&name.as_str()) {
+                continue;
+            }
+            if SECRET_PARAMS.contains(&name.as_str()) {
+                secrets.push((name.clone(), KeySecret(value.clone())));
+            } else {
+                plain.push((name.clone(), value.expose_secret().to_string()));
+            }
+        }
+        plain.sort();
+        secrets.sort_by(|a, b| a.0.cmp(&b.0));
         Self {
             runtime: Handle::try_current().ok().map(|handle| handle.id()),
             read_write,
-            params,
+            params: plain,
+            secrets,
         }
     }
 
-    /// The value of one connection parameter in this key.
+    /// The value of one non-credential connection parameter in this key.
+    /// Credentials are never returned.
     #[cfg(test)]
     pub(crate) fn param(&self, name: &str) -> Option<&str> {
         self.params
@@ -137,7 +175,6 @@ impl<P> SharedPools<P> {
     }
 
     /// Number of keys whose pool is still alive.
-    #[cfg(test)]
     pub(crate) fn live_pools(&self) -> usize {
         self.live_pools_where(|_| true)
     }
@@ -309,5 +346,30 @@ mod tests {
             error.contains("waiting for another registration"),
             "{error}"
         );
+    }
+
+    /// The password decides sharing but is kept only as a secret: two keys
+    /// that differ only in password differ, and the key never hands it out.
+    #[test]
+    fn the_password_splits_keys_but_is_never_exposed() {
+        let a = key(
+            &[("host", "db"), ("user", "u"), ("pass", "secret-a")],
+            false,
+        );
+        let b = key(
+            &[("host", "db"), ("user", "u"), ("pass", "secret-b")],
+            false,
+        );
+        let a_again = key(
+            &[("host", "db"), ("user", "u"), ("pass", "secret-a")],
+            false,
+        );
+        assert!(a != b, "a different password must not share pools");
+        assert!(a == a_again);
+        assert_eq!(a.param("user"), Some("u"));
+        assert_eq!(a.param("pass"), None);
+        assert!(a.params.iter().all(|(_, value)| value != "secret-a"));
+        let url_password = key(&[("host", "db"), ("password", "secret-c")], false);
+        assert_eq!(url_password.param("password"), None);
     }
 }

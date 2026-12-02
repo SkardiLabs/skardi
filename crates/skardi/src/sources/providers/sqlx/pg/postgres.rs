@@ -31,7 +31,7 @@ use datafusion_table_providers::sql::arrow_sql_gen::statement::InsertBuilder;
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
 use datafusion_table_providers::sql::sql_provider_datafusion::SqlTable;
 use futures::{StreamExt, stream};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::any::Any;
 use std::collections::HashMap;
@@ -156,8 +156,10 @@ async fn init_postgres_pools(
     pool_params.remove("write_connection_pool_size");
     pool_params.remove("write_connection_idle_timeout_seconds");
     pool_params.remove("connection_init_timeout_seconds");
+    let mut created_read = false;
     let read_pool = READ_POOLS
         .get_or_create(key.clone(), wait, || {
+            created_read = true;
             retry_with_timeout_budget(label, "read pool creation", init_timeout, || async {
                 PostgresConnectionPool::new(pool_params.clone())
                     .await
@@ -175,8 +177,10 @@ async fn init_postgres_pools(
     // Always get the sqlx pool: needed for schema introspection (handles pgvector and other
     // custom types), and reused for writes and KNN registry population when applicable.
     let sqlx_url = build_sqlx_connection_url(connection_string, options)?;
+    let mut created_sqlx = false;
     let sqlx_pool = SQLX_POOLS
         .get_or_create(key, wait, || {
+            created_sqlx = true;
             retry_with_timeout_budget(label, "sqlx pool creation", init_timeout, || async {
                 settings
                     .sqlx_options()
@@ -187,6 +191,43 @@ async fn init_postgres_pools(
         })
         .await
         .with_context(|| format!("Failed to create sqlx PgPool for '{}'", label.name))?;
+
+    // Name the target field by field: never the password or the full DSN.
+    let param = |name: &str| {
+        pool_params
+            .get(name)
+            .map_or("", |value| value.expose_secret())
+    };
+    let mode = if read_write {
+        "read-write"
+    } else {
+        "read-only"
+    };
+    if created_read || created_sqlx {
+        tracing::info!(
+            "{}: created shared PostgreSQL pools (read: {}, sqlx: {}) for host={} port={} database={} user={} mode={}; live pools in process: read={} sqlx={}",
+            label,
+            if created_read { "new" } else { "reused" },
+            if created_sqlx { "new" } else { "reused" },
+            param("host"),
+            param("port"),
+            param("db"),
+            param("user"),
+            mode,
+            READ_POOLS.live_pools(),
+            SQLX_POOLS.live_pools(),
+        );
+    } else {
+        tracing::debug!(
+            "{}: reusing shared PostgreSQL pools for host={} port={} database={} user={} mode={}",
+            label,
+            param("host"),
+            param("port"),
+            param("db"),
+            param("user"),
+            mode,
+        );
+    }
 
     Ok((read_pool, sqlx_pool, settings.init_timeout))
 }
@@ -2621,8 +2662,9 @@ mod tests {
         backends
     }
 
-    /// Twenty tables on one database with one credential share one read pool
-    /// and one write pool, and dropping every source closes them.
+    /// Twenty tables on one database with one credential, plus a catalog source
+    /// on the same target, share one read pool and one write pool, and dropping
+    /// every source closes them.
     ///
     /// Asserted two ways. The cache must hold exactly one live pool of each
     /// kind for the target. On the server, every backend must fit within those
@@ -2660,6 +2702,16 @@ mod tests {
         // Unique per run, and part of the pool key, so only this test's pools
         // and backends are counted.
         let application_name = format!("skardi_pool_share_{}", std::process::id());
+        // A schema of its own, so the catalog source lists only its tables.
+        let catalog_schema = format!("pool_share_catalog_{}", std::process::id());
+        sqlx::raw_sql(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {catalog_schema};
+             CREATE TABLE IF NOT EXISTS {catalog_schema}.first (id BIGINT);
+             CREATE TABLE IF NOT EXISTS {catalog_schema}.second (id BIGINT);"
+        ))
+        .execute(&admin)
+        .await
+        .expect("create catalog probe schema");
         let ours = |key: &PoolKey| key.param("application_name") == Some(application_name.as_str());
         assert!(backends_for(&admin, &application_name).await.is_empty());
 
@@ -2686,9 +2738,32 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("register probe_{i}: {e}"));
         }
+        // The mixed case: a catalog source on the same target as the table
+        // sources goes through the same pools.
+        let catalog_options = HashMap::from([
+            ("allowed_schemas".to_string(), catalog_schema.clone()),
+            ("user_env".to_string(), "PG_USER".to_string()),
+            ("pass_env".to_string(), "PG_PASSWORD".to_string()),
+        ]);
+        register_postgres_tables(
+            &mut ctx,
+            "probe_catalog",
+            &dsn,
+            Some(&catalog_options),
+            true,
+            None,
+            HierarchyLevel::Catalog,
+        )
+        .await
+        .expect("register catalog source");
         for i in 0..TABLES {
             query_all(&ctx, &format!("SELECT count(*) FROM probe_{i}")).await;
         }
+        query_all(
+            &ctx,
+            &format!("SELECT count(*) FROM probe_catalog.{catalog_schema}.first"),
+        )
+        .await;
 
         assert_eq!(
             (
@@ -2696,7 +2771,8 @@ mod tests {
                 SQLX_POOLS.live_pools_where(ours)
             ),
             (1, 1),
-            "{TABLES} sources on one target must share one read and one sqlx pool"
+            "{TABLES} table sources and a catalog source on one target must share one \
+             read and one sqlx pool"
         );
         // Wait out the read pool's throwaway connection-test backend.
         let held = settled_backends(&admin, &application_name, |b| {
@@ -2739,6 +2815,10 @@ mod tests {
                 .await
                 .expect("drop probe table");
         }
+        sqlx::raw_sql(&format!("DROP SCHEMA {catalog_schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .expect("drop catalog probe schema");
     }
 
     // ─── Scan tests (integration) ───────────────────────────────────────
