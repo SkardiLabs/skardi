@@ -32,9 +32,10 @@ use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresC
 use datafusion_table_providers::sql::sql_provider_datafusion::SqlTable;
 use futures::{StreamExt, stream};
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::any::Any;
 use std::collections::HashMap;
+use std::env;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
@@ -918,54 +919,76 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
         let future = async move {
             let mut total_rows: u64 = 0;
 
-            // Begin transaction
-            let mut tx = pool.begin().await.map_err(|e| {
-                DataFusionError::Execution(format!("Failed to begin transaction: {e}"))
-            })?;
-
-            // Handle overwrite mode: truncate table first
-            if matches!(op, InsertOp::Overwrite) {
-                let delete_sql = format!("DELETE FROM {}", table_ref.to_quoted_string());
-                sqlx::query(&delete_sql)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        DataFusionError::Execution(format!(
-                            "Failed to delete existing data for overwrite: {e}"
-                        ))
-                    })?;
-            }
-
-            // Collect and insert batches from all input partitions
+            // The input is drained before the transaction begins, up to
+            // `INSERT_BUFFER_BYTES` of statements. The input may be slow: a
+            // document scan yields one batch per file and runs OCR between
+            // them. A transaction begun at the first batch would sit `idle in
+            // transaction` through every later file's parse, holding a pooled
+            // connection and any lock the destination takes on its first
+            // write (skardi-cloud's corpus trigger takes a per-table advisory
+            // lock until commit). Statements are built as batches arrive
+            // (unsupported input is refused before anything is opened) and
+            // sent in one short transaction, as the SQLite insert does. A
+            // document chunk (at most 64 MiB of files) normally stays below
+            // the bound, but extracted text can outgrow its source (an xlsx or
+            // docx is a ZIP); an input that reaches the bound begins there and
+            // streams the rest, logging that it did, so memory stays bounded.
+            let bound = insert_buffer_bytes();
+            let mut pending: Vec<String> = Vec::new();
+            let mut pending_bytes = 0usize;
+            let mut tx: Option<Transaction<'static, Postgres>> = None;
             for mut input_stream in input_streams {
                 while let Some(batch_result) = input_stream.next().await {
                     let batch = batch_result?;
                     if batch.num_rows() == 0 {
                         continue;
                     }
-
                     // Project out auto-generated columns
                     let filtered_batch = filter_batch_columns(&batch, &auto_gen_cols)?;
-                    let num_rows = filtered_batch.num_rows() as u64;
-
-                    let insert_sql = build_insert_sql(&table_ref, &filtered_batch)?;
-
-                    // Execute via sqlx within the transaction
-                    sqlx::query(&insert_sql)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| {
-                            DataFusionError::Execution(format!("Failed to execute INSERT: {e}"))
-                        })?;
-
-                    total_rows += num_rows;
+                    total_rows += filtered_batch.num_rows() as u64;
+                    // Rendered in slices of rows, so one large batch never
+                    // becomes one statement far past the bound.
+                    for (offset, len) in row_slices(filtered_batch.num_rows()) {
+                        let insert_sql =
+                            build_insert_sql(&table_ref, &filtered_batch.slice(offset, len))?;
+                        pending_bytes += insert_sql.len();
+                        pending.push(insert_sql);
+                        if pending_bytes >= bound {
+                            if tx.is_none() {
+                                // Once per insert. Extracted text can outgrow its
+                                // source (an xlsx or docx is a ZIP), so even a
+                                // document chunk can get here.
+                                tracing::warn!(
+                                    table = %table_ref,
+                                    bound,
+                                    held_bytes = pending_bytes,
+                                    "postgres insert: its statements passed the buffer bound before \
+                                     its input ended; the transaction is open while the rest is read \
+                                     (raise {INSERT_BUFFER_BYTES_ENV} to keep it closed)"
+                                );
+                                tx = Some(begin_insert(&pool, &table_ref, op).await?);
+                            }
+                            let open = tx.as_mut().expect("the transaction was begun above");
+                            send_inserts(open, &mut pending).await?;
+                            pending_bytes = 0;
+                        }
+                    }
                 }
             }
 
-            // Commit transaction
-            tx.commit().await.map_err(|e| {
-                DataFusionError::Execution(format!("Failed to commit transaction: {e}"))
-            })?;
+            // An append with no rows touches nothing and opens no
+            // transaction; an overwrite with no rows still empties the table.
+            if tx.is_none() && (!pending.is_empty() || matches!(op, InsertOp::Overwrite)) {
+                tx = Some(begin_insert(&pool, &table_ref, op).await?);
+            }
+            if let Some(open) = tx.as_mut() {
+                send_inserts(open, &mut pending).await?;
+            }
+            if let Some(tx) = tx {
+                tx.commit().await.map_err(|e| {
+                    DataFusionError::Execution(format!("Failed to commit transaction: {e}"))
+                })?;
+            }
 
             let count_array = Arc::new(UInt64Array::from(vec![total_rows]));
             RecordBatch::try_new(output_schema, vec![count_array]).map_err(DataFusionError::from)
@@ -976,6 +999,97 @@ impl ExecutionPlan for SqlxPostgresInsertExec {
             stream::once(future),
         )))
     }
+}
+
+/// How many bytes of INSERT statements an insert holds before it begins its
+/// transaction (see `SqlxPostgresInsertExec::execute`), when
+/// [`INSERT_BUFFER_BYTES_ENV`] does not say otherwise.
+pub const DEFAULT_INSERT_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Engine setting for the bound above, in bytes. A host with more memory per
+/// insert (an ETL worker with a 3Gi limit) can raise it if the warning the
+/// insert logs on crossing it shows up.
+pub const INSERT_BUFFER_BYTES_ENV: &str = "SKARDI_POSTGRES_INSERT_BUFFER_BYTES";
+
+static INSERT_BUFFER_BYTES: LazyLock<usize> =
+    LazyLock::new(|| insert_buffer_bytes_from(env::var(INSERT_BUFFER_BYTES_ENV).ok().as_deref()));
+
+/// The bound from the setting's raw value: a positive byte count, or the
+/// default (with a warning naming the bad value).
+fn insert_buffer_bytes_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") => DEFAULT_INSERT_BUFFER_BYTES,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(bytes) if bytes > 0 => bytes,
+            _ => {
+                tracing::warn!(
+                    "{INSERT_BUFFER_BYTES_ENV}={raw:?} is not a positive byte count; using {DEFAULT_INSERT_BUFFER_BYTES}"
+                );
+                DEFAULT_INSERT_BUFFER_BYTES
+            }
+        },
+    }
+}
+
+/// The bound in force: small in tests, so one can cross it.
+fn insert_buffer_bytes() -> usize {
+    if cfg!(test) {
+        4 * 1024
+    } else {
+        *INSERT_BUFFER_BYTES
+    }
+}
+
+/// The most rows one INSERT statement carries: a batch is rendered in slices
+/// of this many rows, so its statements stay near the buffer bound's scale
+/// even when the batch itself is far larger. One row larger than the bound
+/// is still one statement.
+const INSERT_SLICE_ROWS: usize = 1024;
+
+/// `(offset, len)` of each slice of `rows` rows, at most [`INSERT_SLICE_ROWS`]
+/// long.
+fn row_slices(rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..rows)
+        .step_by(INSERT_SLICE_ROWS)
+        .map(move |offset| (offset, INSERT_SLICE_ROWS.min(rows - offset)))
+}
+
+/// Send and drop the pending statements inside `tx`.
+async fn send_inserts(
+    tx: &mut Transaction<'static, Postgres>,
+    pending: &mut Vec<String>,
+) -> DataFusionResult<()> {
+    for insert_sql in pending.drain(..) {
+        sqlx::query(&insert_sql)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| DataFusionError::Execution(format!("Failed to execute INSERT: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Begin the insert's transaction; an overwrite empties the table inside it.
+async fn begin_insert(
+    pool: &PgPool,
+    table_ref: &TableReference,
+    op: InsertOp,
+) -> DataFusionResult<Transaction<'static, Postgres>> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| DataFusionError::Execution(format!("Failed to begin transaction: {e}")))?;
+    if matches!(op, InsertOp::Overwrite) {
+        let delete_sql = format!("DELETE FROM {}", table_ref.to_quoted_string());
+        sqlx::query(&delete_sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Failed to delete existing data for overwrite: {e}"
+                ))
+            })?;
+    }
+    Ok(tx)
 }
 
 /// The upstream primitive-list builder replaces NULL children with their
@@ -1407,7 +1521,10 @@ mod tests {
     use datafusion::physical_plan::{collect, displayable};
     use secrecy::ExposeSecret;
     use sqlx::postgres::PgPoolOptions;
+    use std::process;
     use std::sync::{Mutex, RwLock};
+    use tokio::sync::oneshot;
+    use tokio::{task, time};
 
     // ─── build_sqlx_connection_url tests ────────────────────────────────
 
@@ -3631,5 +3748,384 @@ mod tests {
             "the Filter node must survive, or UPDATE/DELETE lose their \
              WHERE and rewrite the whole table:\n{rendered}"
         );
+    }
+
+    // ─── INSERT opens its transaction only once its input is drained ───
+
+    /// An input whose single partition yields `first` at once (when given),
+    /// then `batch` only once `gate` fires; with the gate never fired it stays
+    /// pending, like a document scan in the middle of a long OCR stretch
+    /// after its first file.
+    struct GatedExec {
+        first: Option<RecordBatch>,
+        batch: RecordBatch,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl GatedExec {
+        fn new(batch: RecordBatch, gate: oneshot::Receiver<()>) -> Self {
+            let properties = PlanProperties::new(
+                EquivalenceProperties::new(batch.schema()),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            );
+            Self {
+                first: None,
+                batch,
+                gate: Mutex::new(Some(gate)),
+                properties: Arc::new(properties),
+            }
+        }
+
+        fn after(first: RecordBatch, batch: RecordBatch, gate: oneshot::Receiver<()>) -> Self {
+            Self {
+                first: Some(first),
+                ..Self::new(batch, gate)
+            }
+        }
+    }
+
+    impl fmt::Debug for GatedExec {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "GatedExec")
+        }
+    }
+
+    impl DisplayAs for GatedExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "GatedExec")
+        }
+    }
+
+    impl ExecutionPlan for GatedExec {
+        fn name(&self) -> &str {
+            "GatedExec"
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.batch.schema()
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> DataFusionResult<SendableRecordBatchStream> {
+            let gate = self.gate.lock().unwrap().take().expect("executed once");
+            let batch = self.batch.clone();
+            let output = stream::once(async move {
+                // A dropped sender also opens the gate; the tests keep it.
+                let _ = gate.await;
+                Ok(batch)
+            });
+            let output = stream::iter(self.first.clone().map(Ok)).chain(output);
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.batch.schema(),
+                output,
+            )))
+        }
+    }
+
+    fn one_id_batch(id: i64) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![id]))]).unwrap()
+    }
+
+    /// A pool that cannot connect and says so within 50 ms: any `begin`
+    /// fails fast instead of waiting.
+    fn unreachable_pool() -> PgPool {
+        PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool")
+    }
+
+    /// The stand-in input is a well-formed leaf plan, so the insert treats it
+    /// like a real scan.
+    #[test]
+    fn the_gated_input_is_a_leaf_plan() {
+        let (_open, gate) = oneshot::channel();
+        let input = Arc::new(GatedExec::new(one_id_batch(1), gate));
+        assert_eq!(input.name(), "GatedExec");
+        assert!(input.children().is_empty());
+        assert!(input.as_any().is::<GatedExec>());
+        assert_eq!(input.schema(), one_id_batch(1).schema());
+        assert_eq!(format!("{input:?}"), "GatedExec");
+        let same = Arc::clone(&input).with_new_children(vec![]).unwrap();
+        assert_eq!(
+            format!("{}", displayable(same.as_ref()).one_line()).trim(),
+            "GatedExec"
+        );
+    }
+
+    /// While the input has yielded nothing, the insert must not have begun a
+    /// transaction. Before this fix `BEGIN` was sent before the first pull,
+    /// so against this pool the insert failed within 50 ms ("Failed to begin
+    /// transaction") instead of waiting for its input.
+    #[tokio::test]
+    async fn an_insert_over_a_pending_input_opens_no_transaction() {
+        let pool = unreachable_pool();
+        let (_open_gate, gate) = oneshot::channel();
+        let input = Arc::new(GatedExec::new(one_id_batch(1), gate));
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool.clone()),
+            TableReference::partial("public", "never_written"),
+            vec![],
+            input,
+            InsertOp::Append,
+        );
+        let ctx = SessionContext::new();
+        let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
+        let waited = time::timeout(Duration::from_millis(300), output.next()).await;
+        assert!(
+            waited.is_err(),
+            "the insert finished before its input yielded: {:?}",
+            waited.map(|item| item.map(|r| r.map(|b| b.num_rows())))
+        );
+        assert_eq!(
+            pool.size(),
+            0,
+            "no connection may be taken for a pending input"
+        );
+    }
+
+    /// The first batch is not a reason to begin either: a document scan
+    /// yields a batch per file and parses the next file after it. Begun at
+    /// the first batch, the transaction (and the destination's write lock)
+    /// would be held through every later file's OCR. Against this pool a
+    /// begin fails within 50 ms, so the insert would have ended at once.
+    #[tokio::test]
+    async fn an_insert_whose_input_yields_then_waits_opens_no_transaction() {
+        let pool = unreachable_pool();
+        let (_open_gate, gate) = oneshot::channel();
+        let input = Arc::new(GatedExec::after(one_id_batch(1), one_id_batch(2), gate));
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool.clone()),
+            TableReference::partial("public", "never_written"),
+            vec![],
+            input,
+            InsertOp::Append,
+        );
+        let ctx = SessionContext::new();
+        let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
+        let waited = time::timeout(Duration::from_millis(300), output.next()).await;
+        assert!(
+            waited.is_err(),
+            "the insert began after the first batch: {:?}",
+            waited.map(|item| item.map(|r| r.map(|b| b.num_rows())))
+        );
+        assert_eq!(pool.size(), 0, "no connection while the input is pending");
+    }
+
+    /// A batch is rendered in slices of at most `INSERT_SLICE_ROWS` rows.
+    #[test]
+    fn a_batch_is_rendered_in_bounded_slices() {
+        assert_eq!(row_slices(0).count(), 0);
+        assert_eq!(row_slices(1).collect::<Vec<_>>(), vec![(0, 1)]);
+        assert_eq!(
+            row_slices(2500).collect::<Vec<_>>(),
+            vec![(0, 1024), (1024, 1024), (2048, 452)]
+        );
+    }
+
+    /// The setting: a positive byte count, else the default.
+    #[test]
+    fn the_insert_buffer_bound_is_configurable() {
+        assert_eq!(insert_buffer_bytes_from(None), DEFAULT_INSERT_BUFFER_BYTES);
+        assert_eq!(
+            insert_buffer_bytes_from(Some(" ")),
+            DEFAULT_INSERT_BUFFER_BYTES
+        );
+        assert_eq!(insert_buffer_bytes_from(Some("536870912")), 536_870_912);
+        assert_eq!(
+            insert_buffer_bytes_from(Some("0")),
+            DEFAULT_INSERT_BUFFER_BYTES
+        );
+        assert_eq!(
+            insert_buffer_bytes_from(Some("lots")),
+            DEFAULT_INSERT_BUFFER_BYTES
+        );
+    }
+
+    /// The buffer is bounded: an input whose statements pass
+    /// the insert buffer bound begins (here: fails to, at once) without waiting
+    /// for the rest of its input, so a large generic insert never holds all
+    /// of its statements in memory.
+    #[tokio::test]
+    async fn a_large_input_begins_once_its_statements_pass_the_bound() {
+        let pool = unreachable_pool();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let big = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(0..2000))],
+        )
+        .unwrap();
+        let (_open_gate, gate) = oneshot::channel();
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool),
+            TableReference::partial("public", "never_written"),
+            vec![],
+            Arc::new(GatedExec::after(big, one_id_batch(1), gate)),
+            InsertOp::Append,
+        );
+        let ctx = SessionContext::new();
+        let mut output = writer.execute(0, ctx.task_ctx()).expect("execute");
+        let item = time::timeout(Duration::from_millis(2000), output.next())
+            .await
+            .expect("the insert began before its input ended")
+            .expect("an item");
+        let error = item.expect_err("the unreachable pool refuses the begin");
+        assert!(
+            error.to_string().contains("Failed to begin transaction"),
+            "{error}"
+        );
+    }
+
+    /// An append over an input with no rows touches nothing: no transaction,
+    /// a count of zero. Before this fix it began and committed an empty
+    /// transaction, which against this pool was an error.
+    #[tokio::test]
+    async fn an_append_with_no_rows_opens_no_transaction() {
+        let pool = unreachable_pool();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool.clone()),
+            TableReference::partial("public", "never_written"),
+            vec![],
+            Arc::new(EmptyExec::new(schema)),
+            InsertOp::Append,
+        );
+        let ctx = SessionContext::new();
+        let batches = collect(Arc::new(writer), ctx.task_ctx())
+            .await
+            .expect("an empty append succeeds without a database");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 0);
+        assert_eq!(pool.size(), 0);
+    }
+
+    /// An overwrite with no rows still has to empty the table, so it must
+    /// still reach the database (here: fail to, with the begin error).
+    #[tokio::test]
+    async fn an_overwrite_with_no_rows_still_begins() {
+        let pool = unreachable_pool();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(pool),
+            TableReference::partial("public", "never_written"),
+            vec![],
+            Arc::new(EmptyExec::new(schema)),
+            InsertOp::Overwrite,
+        );
+        let ctx = SessionContext::new();
+        let error = collect(Arc::new(writer), ctx.task_ctx())
+            .await
+            .expect_err("the overwrite must try to empty the table");
+        assert!(
+            error.to_string().contains("Failed to begin transaction"),
+            "{error}"
+        );
+    }
+
+    /// Live: after the input's first batch and while it is pending, the
+    /// server shows no session of this insert at all, so none `idle in
+    /// transaction`; once the input ends, both rows are committed.
+    #[tokio::test]
+    #[ignore]
+    async fn live_no_session_is_idle_in_transaction_while_the_input_is_pending() {
+        let (user, password) = (
+            env::var("PG_USER").expect("PG_USER"),
+            env::var("PG_PASSWORD").expect("PG_PASSWORD"),
+        );
+        let base = format!("postgres://{user}:{password}@127.0.0.1:5432/mydb?sslmode=disable");
+        let admin = PgPool::connect(&base).await.expect("CI PostgreSQL service");
+        let table = format!("insert_gate_probe_{}", process::id());
+        sqlx::raw_sql(&format!(
+            "CREATE TABLE IF NOT EXISTS public.{table} (id BIGINT)"
+        ))
+        .execute(&admin)
+        .await
+        .expect("create probe table");
+        let application_name = format!("skardi_insert_gate_{}", process::id());
+        let writer_pool =
+            PgPool::connect_lazy(&format!("{base}&application_name={application_name}"))
+                .expect("writer pool");
+
+        let (open_gate, gate) = oneshot::channel();
+        let writer = SqlxPostgresInsertExec::new(
+            Arc::new(writer_pool.clone()),
+            TableReference::partial("public", table.as_str()),
+            vec![],
+            Arc::new(GatedExec::after(one_id_batch(41), one_id_batch(42), gate)),
+            InsertOp::Append,
+        );
+        let ctx = SessionContext::new();
+        let insert = task::spawn(collect(Arc::new(writer), ctx.task_ctx()));
+
+        time::sleep(Duration::from_millis(500)).await;
+        let in_transaction: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE application_name = $1 AND state LIKE 'idle in transaction%'",
+        )
+        .bind(&application_name)
+        .fetch_one(&admin)
+        .await
+        .expect("read pg_stat_activity");
+        assert_eq!(
+            in_transaction, 0,
+            "a transaction is open across the pending input"
+        );
+        assert!(
+            backends_for(&admin, &application_name).await.is_empty(),
+            "the insert connected before its input yielded"
+        );
+
+        open_gate.send(()).expect("gate");
+        let batches = insert.await.expect("join").expect("insert");
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(count, 2);
+        let stored: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM public.{table} WHERE id IN (41, 42)"
+        ))
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        assert_eq!(stored, 2);
+        writer_pool.close().await;
+        sqlx::raw_sql(&format!("DROP TABLE public.{table}"))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }
