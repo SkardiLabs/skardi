@@ -14,13 +14,18 @@
 # wrong key is a hard 400, checked live without credentials). Every input
 # set below reached the credential wall on that gateway.
 #
-# ⚠️ UNPROBED AGAINST A REAL FEISHU TENANT. The row shapes come from
-# Feishu's API reference (read 2026-11-18), Feishu's Go SDK and the
-# executor source. The meeting and the search item are declared LOOSE by
-# the gateway (empty `properties`), so no column reading them is protected
-# by the fingerprint gate; `relatedArtifacts` declares its two tokens. The module doc of
-# packs/feishu_meetings.rs lists every unprobed assumption and the probe
-# that settles it, and records every wire decision with its why.
+# ⚠️ MOSTLY UNPROBED AGAINST A REAL FEISHU TENANT. Observed on a real
+# tenant (2026-12-07): the `meeting` key set of `feishu.get_vc_meeting`
+# with `includeParticipants`, on ENDED meetings only — `app_link` and
+# `calendar_event_id` present, no `url`. Still unprobed: a meeting in
+# progress, the search, and the `includeArtifacts` (notes) answer. Those
+# row shapes come from Feishu's API reference (read 2026-11-18), Feishu's
+# Go SDK and the executor source. The meeting and the search item are
+# declared LOOSE by the gateway (empty `properties`), so no column reading
+# them is protected by the fingerprint gate; `relatedArtifacts` declares
+# its two tokens. The module doc of packs/feishu_meetings.rs lists every
+# unprobed assumption and the probe that settles it, and records every
+# wire decision with its why.
 #
 # Lark mirror: `lark_meetings` is this file with `feishu` replaced by
 # `lark` in the pack name, the action prefix and the `provider` constant
@@ -76,14 +81,21 @@ tables:
     fixed_inputs:
       includeParticipants: true
     derive:
+      # The meeting's link, `url` first. Feishu's reference documents `url`
+      # (会议链接, a `vc.feishu.cn/j/...` join link) and shows it on a meeting
+      # in progress; every real read of an ENDED meeting (2026-12-07) had no
+      # `url` and carried `app_link`, a Feishu client deep link
+      # (`https://applink.feishu.cn/client/videochat/open?...`), instead.
+      # The join link is the better link wherever Feishu gives one.
+      coalesce:
+        link: [meeting.url, meeting.app_link]
       constants:
         provider: feishu
-        # Feishu documents no series id, no organizer email, no attendee
-        # email and no calendar link on a VC meeting (findings §2.4).
+        # Feishu documents no series id, no organizer email and no
+        # attendee email on a VC meeting (findings §2.4).
         series_id: null
         organizer_email: null
         attendee_emails: null
-        calendar_event_id: null
     columns:
       - { name: provider, path: provider, type: utf8, nullable: false }
       - { name: meeting_id, path: meeting.id, type: utf8, nullable: false }
@@ -98,9 +110,11 @@ tables:
       - { name: attendee_emails, path: attendee_emails, type: utf8_list, nullable: true }
       # Who actually joined: each participant's `id`, as Feishu returns it.
       - { name: attendee_ids, path: meeting.participants, type: utf8_list_from_object_key, key: id, nullable: true }
-      # The meeting's own link.
-      - { name: url, path: meeting.url, type: utf8, nullable: true }
-      - { name: calendar_event_id, path: calendar_event_id, type: utf8, nullable: true }
+      # `url` when Feishu answers one, else `app_link` (the coalesce above).
+      - { name: url, path: link, type: utf8, nullable: true }
+      # Feishu's calendar event id, as the meeting carries it (present on
+      # every real read observed).
+      - { name: calendar_event_id, path: meeting.calendar_event_id, type: utf8, nullable: true }
 
   # One row per document Feishu wrote for a meeting: the 智能纪要 as kind
   # `notes`, the 逐字稿 as kind `transcript`. With `includeArtifacts` the
