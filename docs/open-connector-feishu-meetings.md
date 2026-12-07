@@ -30,11 +30,14 @@ against a local gateway built from Open Connector main `8a7d91a2`
 merged, which gave `get_vc_meeting` its `includeArtifacts`), where every
 input set the pack generates passed the strict schemas.
 
-> **No real Feishu tenant has been read.** The row shapes come from
-> Feishu's API reference, its Go SDK and the executor source. The gateway
-> declares the meeting and the search item loose, so the fingerprint gate
-> protects no column read from them; it does declare the two document
-> tokens. The verification section at the end lists every assumption and
+> **Observed on a real Feishu tenant: only the `meeting` key set of
+> `feishu.get_vc_meeting` with `includeParticipants`, on ended meetings
+> (2026-12-07).** A meeting in progress, the search, and the
+> `includeArtifacts` (notes) answer are still unprobed; those row shapes
+> come from Feishu's API reference, its Go SDK and the executor source.
+> The gateway declares the meeting and the search item loose, so the
+> fingerprint gate protects no column read from them; it does declare the
+> two document tokens. The verification section at the end lists every assumption and
 > the probe that settles it.
 
 ## Binding
@@ -112,8 +115,18 @@ answers only the member's own meetings, 90 days back.**
 | `organizer_id` | utf8 | `meeting.host_user.id` — the host's open_id |
 | `attendee_emails` | list\<utf8\> | **always NULL** |
 | `attendee_ids` | list\<utf8\> | each `meeting.participants[].id` — who joined, as Feishu returns them |
-| `url` | utf8 | `meeting.app_link` — a Feishu client deep link (`https://applink.feishu.cn/client/videochat/open?...`); the meeting read has no `url` key |
+| `url` | utf8 | `meeting.url`, else `meeting.app_link` — see below |
 | `calendar_event_id` | utf8 | `meeting.calendar_event_id` |
+
+- **The link prefers `url` over `app_link`, through `derive.coalesce`**
+  (see [Row derivation: `derive:`](open-connector.md#row-derivation-derive)).
+  Feishu's reference documents `url` as the meeting link (会议链接, a
+  `vc.feishu.cn/j/...` join link) and shows it on a meeting in progress.
+  Every ended meeting read for real had no `url` and carried `app_link`, a
+  Feishu client deep link (`https://applink.feishu.cn/client/videochat/open?...`).
+  The join link is the better link wherever Feishu gives one, so it comes
+  first and `app_link` is the fallback. Neither present, or both `""`, is
+  NULL.
 
 ### `meeting_notes` — `feishu.get_vc_meeting`, `includeArtifacts`
 
@@ -199,8 +212,8 @@ meetings, answered a `meeting` whose keys were exactly `app_link`,
 `calendar_event_id`, `create_time`, `end_time`, `host_user`, `id`,
 `is_external_to_operator`, `meeting_no`, `participant_count`,
 `participant_count_accumulated`, `participants`, `start_time`, `status`,
-`topic`. There is no `url` key, so `url` reads `app_link`. Whether a
-meeting still running answers a `url` is not observed.
+`topic`. There is no `url` key, so on an ended meeting `url` reads the
+`app_link` fallback.
 
 Settled without a probe, by Feishu's Go SDK (`larksuite/oapi-sdk-go`,
 `service/vc/v1/model.go`, `GetMeetingRespData`): the answer body is
@@ -237,10 +250,14 @@ Feishu tenant:
 13. That `host_user.id` is the host's open_id.
 14. That both field scopes are grantable without tenant-admin approval.
 15. That Lark answers the same shapes.
+16. That a meeting in progress answers `url` (the reference's example), so
+    the link is the join link while the meeting runs.
 
 The fixtures under
 `crates/skardi/src/sources/providers/open_connector/packs/fixtures/feishu_meetings/`
-are **synthetic**: shaped by Feishu's reference and the executor source,
-with invented meeting ids, open_ids, document tokens and topics like
+are **synthetic**: `meeting.json` carries the `meeting` key set observed on
+ended meetings, `meeting_in_progress.json` the reference's in-progress
+example, and the rest is shaped by Feishu's reference and the executor
+source, all with invented meeting ids, open_ids, document tokens and topics like
 "Weekly sync". Meetings and their documents are customer content; the live
 pass must redact before it replaces them.

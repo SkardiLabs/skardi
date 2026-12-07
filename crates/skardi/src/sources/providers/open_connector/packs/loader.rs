@@ -145,6 +145,13 @@ fn convert_table(
                     into: leak_str(unpivot.into),
                     label: leak_str(unpivot.label),
                 }),
+                coalesce: leak_slice(
+                    derive
+                        .coalesce
+                        .into_iter()
+                        .map(|(key, paths)| (leak_str(key), leak_str_slice(paths)))
+                        .collect(),
+                ),
                 constants: leak_slice(constants),
                 format: leak_slice(
                     derive
@@ -304,7 +311,7 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
     if derive.is_empty() {
         return Err(format!(
             "{id}: `derive` declares nothing; drop the block or declare one of skip_when_null, \
-             explode, unpivot, constants, format"
+             explode, unpivot, coalesce, constants, format"
         ));
     }
     if let Some(path) = derive.skip_when_null {
@@ -388,6 +395,23 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
             ));
         }
     }
+    for (key, paths) in derive.coalesce {
+        check_derived_key(id, "derive coalesce", key)?;
+        let what = format!("derive coalesce '{key}'");
+        // One path is a column `path` spelt the long way; a step that
+        // cannot fall back to anything is a misreading of what it is for.
+        if paths.len() < 2 {
+            return Err(format!(
+                "{id}: {what} names {} path(s); coalesce picks the first present of two or \
+                 more, and a single path belongs in the column's `path`",
+                paths.len()
+            ));
+        }
+        for path in *paths {
+            check_row_relative_path(id, &what, path)?;
+        }
+        check_disjoint_paths(id, &what, "a scalar", paths)?;
+    }
     for (key, _) in derive.constants {
         check_derived_key(id, "derive constant", key)?;
     }
@@ -461,6 +485,61 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
             }
         }
     }
+    // Coalesce reads the rows explode and unpivot yield, which carry none
+    // of their consumed paths: a coalesce path at or below one would never
+    // be present, silently passed over on every row.
+    let consumed: Vec<(&str, &str, &str)> = derive
+        .explode
+        .iter()
+        .flat_map(|explode| {
+            explode
+                .paths
+                .iter()
+                .map(move |path| ("explode", *path, explode.into))
+        })
+        .chain(derive.unpivot.iter().flat_map(|unpivot| {
+            unpivot
+                .from
+                .iter()
+                .map(move |field| ("unpivot", field.path, unpivot.into))
+        }))
+        .collect();
+    for (key, paths) in derive.coalesce {
+        for &read in paths.iter() {
+            if let Some((step, path, into)) = consumed
+                .iter()
+                .find(|(_, path, _)| reads_at_or_below(read, path))
+            {
+                return Err(format!(
+                    "{id}: derive coalesce '{key}' reads '{read}', which derive {step} consumes \
+                     ('{path}'); a derived row carries that value under '{into}'"
+                ));
+            }
+            // Coalesce runs before constants and format and writes its own
+            // keys one after another, so a path under one of those keys
+            // would read the wire value or the derived one depending on an
+            // implementation order. Reading its OWN key is the wire value,
+            // always: the key is written only after every path is read.
+            let head = read.split('.').next().unwrap_or(read);
+            let writer = if head != *key && derive.coalesce.iter().any(|(other, _)| *other == head)
+            {
+                Some("coalesce")
+            } else if derive.constants.iter().any(|(other, _)| *other == head) {
+                Some("constant")
+            } else if derive.format.iter().any(|(other, _)| *other == head) {
+                Some("format")
+            } else {
+                None
+            };
+            if let Some(writer) = writer {
+                return Err(format!(
+                    "{id}: derive coalesce '{key}' reads '{read}', which derive {writer} \
+                     '{head}' writes; a coalesce reads wire, explode and unpivot keys, never a \
+                     coalesce, constant or format key"
+                ));
+            }
+        }
+    }
     // One key, one writer: a key two steps write would be whichever ran
     // last, and the order is an implementation fact, not a declaration.
     let written = derive.written_keys();
@@ -468,7 +547,8 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
     for key in &written {
         if !seen.insert(*key) {
             return Err(format!(
-                "{id}: derive writes '{key}' twice (across explode, unpivot, constants and format)"
+                "{id}: derive writes '{key}' twice (across explode, unpivot, coalesce, constants \
+                 and format)"
             ));
         }
     }
@@ -509,9 +589,17 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
                     .map(|paths| paths.iter().any(|p| p.split('.').next() == Some(*key)))
                     .unwrap_or(false)
             });
-        if !read_by_a_column && !read_by_a_template {
+        // A coalesce reading its own key reads the wire value, as a
+        // template does, so it does not count as reading the derived one.
+        let read_by_a_coalesce = derive
+            .coalesce
+            .iter()
+            .filter(|(coalesce_key, _)| coalesce_key != key)
+            .any(|(_, paths)| paths.iter().any(|p| p.split('.').next() == Some(*key)));
+        if !read_by_a_column && !read_by_a_template && !read_by_a_coalesce {
             return Err(format!(
-                "{id}: derive writes '{key}', which no column path and no format template reads"
+                "{id}: derive writes '{key}', which no column path, no coalesce and no format \
+                 template reads"
             ));
         }
     }
@@ -532,6 +620,10 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
     if let Some(unpivot) = &derive.unpivot {
         non_object_keys.push(("unpivot `into`", unpivot.into));
         non_object_keys.push(("unpivot `label`", unpivot.label));
+    }
+    // Coalesce writes a scalar or null, never an object.
+    for (key, _) in derive.coalesce {
+        non_object_keys.push(("coalesce", *key));
     }
     for (key, value) in derive.constants {
         if !matches!(value, FixedValue::Json(json) if json.is_object()) {
@@ -1114,6 +1206,11 @@ struct DeriveDoc {
     explode: Option<ExplodeDoc>,
     #[serde(default)]
     unpivot: Option<UnpivotDoc>,
+    /// Each key's paths in order of preference; a list, so the order is
+    /// the asset's. BTreeMap over the keys for the same determinism as
+    /// `constants`.
+    #[serde(default)]
+    coalesce: BTreeMap<String, Vec<String>>,
     /// BTreeMap so the written keys (and so any collision error) are
     /// deterministic regardless of asset layout.
     #[serde(default)]
@@ -1470,6 +1567,8 @@ enum FormatDoc {
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::StringArray;
+    use arrow::record_batch::RecordBatch;
     use rstest::rstest;
 
     use super::*;
@@ -2431,7 +2530,7 @@ tables:
             ),
             (
                 "    derive: { constants: { unread: zoom } }",
-                "writes 'unread', which no column path and no format template reads",
+                "writes 'unread', which no column path, no coalesce and no format template reads",
             ),
             // Explode consumes its paths, the chosen array and every
             // fallback: nothing may read one afterwards.
@@ -2897,7 +2996,7 @@ tables:
     // make the derived key "read" by anything.
     #[case::self_read_does_not_count_as_a_reader(
         r#"{ unread: "{unread}#x", a_id: "{id}" }"#,
-        "derive writes 'unread', which no column path and no format template reads"
+        "derive writes 'unread', which no column path, no coalesce and no format template reads"
     )]
     fn a_format_template_cannot_read_another_templates_key(
         #[case] format: &str,
@@ -3023,6 +3122,173 @@ tables:
       - {{ name: derived, path: {path}, type: utf8, nullable: true }}"#
         ))
         .expect("a derived key read whole or below a possible object loads");
+    }
+
+    /// The Feishu meeting-link shape: one key, the wire's `url` preferred
+    /// over its `app_link`.
+    #[test]
+    fn derive_parses_coalesce_with_its_paths_in_the_written_order() {
+        let pack = pack_with(
+            r#"    action: demo.get
+    row_path: "$"
+    row_shape: object
+    pagination: { strategy: single_page }
+    derive:
+      coalesce: { link: [meeting.url, meeting.app_link] }
+      format: { label: "{meeting.id}@{link}" }
+    columns:
+      - { name: url, path: link, type: utf8, nullable: true }
+      - { name: label, path: label, type: utf8, nullable: true }"#,
+        )
+        .expect("a coalesce block parses");
+        let derive = pack.tables[0].derive.expect("declared");
+        assert_eq!(
+            derive.coalesce,
+            [("link", ["meeting.url", "meeting.app_link"].as_slice())]
+        );
+        let rows = derive
+            .apply(
+                pack.tables[0].id,
+                &[
+                    serde_json::json!({"meeting": {"id": "m-1", "url": "u", "app_link": "a"}}),
+                    serde_json::json!({"meeting": {"id": "m-2", "app_link": "a"}}),
+                    serde_json::json!({"meeting": {"id": "m-3"}}),
+                ],
+                1,
+            )
+            .expect("derives");
+        let batch = RowConverter::new(pack.tables[0].fields)
+            .expect("converter")
+            .convert(&rows, 1)
+            .expect("converts");
+        assert_eq!(column_strings(&batch, "url"), [Some("u"), Some("a"), None]);
+        assert_eq!(
+            column_strings(&batch, "label"),
+            [Some("m-1@u"), Some("m-2@a"), None],
+            "a template reads the coalesced key"
+        );
+    }
+
+    fn column_strings<'a>(batch: &'a RecordBatch, name: &str) -> Vec<Option<&'a str>> {
+        let column = batch.column_by_name(name).expect("column");
+        let strings = column.as_any().downcast_ref::<StringArray>().expect("utf8");
+        strings.iter().collect()
+    }
+
+    #[rstest]
+    #[case::a_single_path(
+        "coalesce: { link: [meeting.url] }",
+        "derive coalesce 'link' names 1 path(s)"
+    )]
+    #[case::no_paths("coalesce: { link: [] }", "derive coalesce 'link' names 0 path(s)")]
+    #[case::a_dotted_key("coalesce: { a.b: [meeting.url, meeting.app_link] }", "contains '.'")]
+    #[case::a_dollar_path(
+        r#"coalesce: { link: ["$.meeting.url", meeting.app_link] }"#,
+        "must not start with '$'"
+    )]
+    #[case::an_empty_segment(
+        "coalesce: { link: [meeting..url, meeting.app_link] }",
+        "empty segment"
+    )]
+    #[case::a_repeated_path(
+        "coalesce: { link: [meeting.url, meeting.url] }",
+        "reads the path 'meeting.url' twice"
+    )]
+    #[case::a_nested_path(
+        "coalesce: { link: [meeting, meeting.url] }",
+        "reads 'meeting.url' below 'meeting'"
+    )]
+    #[case::a_key_a_constant_also_writes(
+        "coalesce: { link: [meeting.url, meeting.app_link] }, constants: { link: null }",
+        "writes 'link' twice"
+    )]
+    #[case::a_key_a_template_also_writes(
+        r#"coalesce: { link: [meeting.url, meeting.app_link] }, format: { link: "{meeting.id}" }"#,
+        "writes 'link' twice"
+    )]
+    #[case::a_path_under_another_coalesce_key(
+        "coalesce: { link: [meeting.url, other], other: [meeting.a, meeting.b] }",
+        "derive coalesce 'link' reads 'other', which derive coalesce 'other' writes"
+    )]
+    #[case::a_path_under_a_constant(
+        "coalesce: { link: [meeting.url, provider] }, constants: { provider: demo }",
+        "derive coalesce 'link' reads 'provider', which derive constant 'provider' writes"
+    )]
+    #[case::a_path_under_a_format_key(
+        r#"coalesce: { link: [meeting.url, label] }, format: { label: "{meeting.id}" }"#,
+        "derive coalesce 'link' reads 'label', which derive format 'label' writes"
+    )]
+    #[case::a_path_unpivot_consumes(
+        "coalesce: { link: [meeting.url, artifacts.notes] }, unpivot: { into: token, label: kind, from: [{ label: notes, path: artifacts.notes }] }",
+        "derive coalesce 'link' reads 'artifacts.notes', which derive unpivot consumes"
+    )]
+    #[case::a_path_explode_consumes(
+        "coalesce: { link: [meeting.url, steps.0] }, explode: { paths: [steps], into: token }",
+        "derive coalesce 'link' reads 'steps.0', which derive explode consumes"
+    )]
+    #[case::an_unread_key(
+        "coalesce: { unread: [meeting.url, meeting.app_link], link: [meeting.url, meeting.app_link] }",
+        "derive writes 'unread', which no column path, no coalesce and no format template reads"
+    )]
+    fn coalesce_invariants_are_rejected_with_targeted_errors(
+        #[case] derive: &str,
+        #[case] expected: &str,
+    ) {
+        let err = pack_with(&format!(
+            r#"    action: demo.get
+    row_path: "$"
+    row_shape: object
+    pagination: {{ strategy: single_page }}
+    derive: {{ {derive} }}
+    columns:
+      - {{ name: url, path: link, type: utf8, nullable: true }}
+      - {{ name: provider, path: provider, type: utf8, nullable: true }}
+      - {{ name: label, path: label, type: utf8, nullable: true }}
+      - {{ name: token, path: token, type: utf8, nullable: true }}
+      - {{ name: kind, path: kind, type: utf8, nullable: true }}
+      - {{ name: other, path: other, type: utf8, nullable: true }}"#
+        ))
+        .expect_err(expected);
+        assert!(err.contains(expected), "want {expected:?} in: {err}");
+    }
+
+    /// A coalesced key holds a scalar or null, so it is read whole; and a
+    /// filter cannot be pushed on it, since the wire rows do not carry it.
+    #[test]
+    fn a_coalesced_key_is_read_whole_and_never_filtered() {
+        let err = pack_with(
+            r#"    action: demo.get
+    row_path: "$"
+    row_shape: object
+    pagination: { strategy: single_page }
+    derive: { coalesce: { link: [meeting.url, meeting.app_link] } }
+    columns:
+      - { name: host, path: link.host, type: utf8, nullable: true }"#,
+        )
+        .expect_err("below a coalesced key");
+        assert!(
+            err.contains("column 'host' reads 'link.host' below derive coalesce 'link'"),
+            "{err}"
+        );
+        let err = derive_table_with_filter_on_coalesce();
+        assert!(
+            err.contains("which derive writes as 'link' after the fetch"),
+            "{err}"
+        );
+    }
+
+    fn derive_table_with_filter_on_coalesce() -> String {
+        pack_with(
+            r#"    action: demo.list
+    row_path: "$.items"
+    pagination: { strategy: single_page }
+    derive: { coalesce: { link: [url, app_link] } }
+    columns:
+      - { name: url, path: link, type: utf8, nullable: true }
+    filters:
+      - { column: url, op: eq, input: url, fidelity: exact }"#,
+        )
+        .expect_err("a filter on a coalesced column")
     }
 
     #[test]

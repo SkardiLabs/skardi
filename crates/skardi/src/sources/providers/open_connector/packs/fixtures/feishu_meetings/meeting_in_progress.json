@@ -1,0 +1,15 @@
+{
+  "meeting": {
+    "id": "7000000000000000004",
+    "topic": "Weekly sync",
+    "url": "https://vc.example.com/j/100000004",
+    "meeting_no": "100000004",
+    "create_time": "1793609940",
+    "start_time": "1793610000",
+    "host_user": {
+      "id": "ou_00000000000000000000000000000001",
+      "user_type": 1
+    },
+    "status": 2
+  }
+}
