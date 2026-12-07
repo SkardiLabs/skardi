@@ -14,10 +14,12 @@
 # wrong key is a hard 400, checked live without credentials). Every input
 # set below reached the credential wall on that gateway.
 #
-# ⚠️ UNPROBED AGAINST A REAL FEISHU TENANT. The row shapes come from
-# Feishu's API reference (read 2026-11-18), Feishu's Go SDK and the
-# executor source. The meeting and the search item are declared LOOSE by
-# the gateway (empty `properties`), so no column reading them is protected
+# ⚠️ MOSTLY UNPROBED AGAINST A REAL FEISHU TENANT. Only the `meetings`
+# read's key set is observed (real runs on ended meetings, 2026-12-07):
+# that is where `url` ← `app_link` and `calendar_event_id` come from. The
+# other row shapes come from Feishu's API reference (read 2026-11-18),
+# Feishu's Go SDK and the executor source. The meeting and the search
+# item are declared LOOSE by the gateway (empty `properties`), so no column reading them is protected
 # by the fingerprint gate; `relatedArtifacts` declares its two tokens. The module doc of
 # packs/feishu_meetings.rs lists every unprobed assumption and the probe
 # that settles it, and records every wire decision with its why.
@@ -78,12 +80,11 @@ tables:
     derive:
       constants:
         provider: feishu
-        # Feishu documents no series id, no organizer email, no attendee
-        # email and no calendar link on a VC meeting (findings §2.4).
+        # Feishu documents no series id, no organizer email and no
+        # attendee email on a VC meeting (findings §2.4).
         series_id: null
         organizer_email: null
         attendee_emails: null
-        calendar_event_id: null
     columns:
       - { name: provider, path: provider, type: utf8, nullable: false }
       - { name: meeting_id, path: meeting.id, type: utf8, nullable: false }
@@ -98,9 +99,14 @@ tables:
       - { name: attendee_emails, path: attendee_emails, type: utf8_list, nullable: true }
       # Who actually joined: each participant's `id`, as Feishu returns it.
       - { name: attendee_ids, path: meeting.participants, type: utf8_list_from_object_key, key: id, nullable: true }
-      # The meeting's own link.
-      - { name: url, path: meeting.url, type: utf8, nullable: true }
-      - { name: calendar_event_id, path: calendar_event_id, type: utf8, nullable: true }
+      # The meeting's link: `app_link`, a Feishu client deep link
+      # (`https://applink.feishu.cn/client/videochat/open?...`). Feishu's
+      # meeting read has no `url` key; real reads of ended meetings
+      # (2026-12-07) never carried one.
+      - { name: url, path: meeting.app_link, type: utf8, nullable: true }
+      # Feishu's calendar event id, as the meeting carries it (present on
+      # every real read observed).
+      - { name: calendar_event_id, path: meeting.calendar_event_id, type: utf8, nullable: true }
 
   # One row per document Feishu wrote for a meeting: the 智能纪要 as kind
   # `notes`, the 逐字稿 as kind `transcript`. With `includeArtifacts` the

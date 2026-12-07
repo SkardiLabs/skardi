@@ -33,7 +33,15 @@
 //! contracts under `fixtures/feishu_meetings/contracts/` were captured
 //! there.
 //!
-//! **UNPROBED: no real Feishu tenant has been read.** Every row-shape fact
+//! **The `meetings` read's key set is observed; the rest is UNPROBED.**
+//! Sixteen real `feishu.get_vc_meeting` runs with participants, all on
+//! ended meetings (2026-12-07), answered a `meeting` whose keys were exactly
+//! `app_link`, `calendar_event_id`, `create_time`, `end_time`,
+//! `host_user`, `id`, `is_external_to_operator`, `meeting_no`,
+//! `participant_count`, `participant_count_accumulated`, `participants`,
+//! `start_time`, `status`, `topic` — no `url` — and `meeting.json` carries
+//! that key set with invented values. Whether a meeting still running
+//! answers a `url` is not observed. Every other row-shape fact
 //! below comes from Feishu's API reference (`GET /vc/v1/meetings/:id` and
 //! `POST /vc/v1/meetings/search`, read 2026-11-18), Feishu's Go SDK
 //! (`larksuite/oapi-sdk-go`, `service/vc/v1/model.go`) and the executor
@@ -87,10 +95,13 @@
 //!   `start_time`/`end_time` → the times (`timestamp_s_string_utc`),
 //!   `host_user.id` (an open_id under the default `user_id_type`) →
 //!   `organizer_id`, each `participants[].id` → `attendee_ids` (who joined,
-//!   as Feishu returns them; no name, no email), `url` → `url`. Feishu
-//!   documents no series, no organizer email, no attendee email and no
-//!   calendar link on a VC meeting: `series_id`, `organizer_email`,
-//!   `attendee_emails`, `calendar_event_id` are explicit-NULL constants.
+//!   as Feishu returns them; no name, no email), `app_link` → `url`,
+//!   `calendar_event_id` → `calendar_event_id`. Feishu's meeting read has
+//!   no `url` key: `app_link` (a Feishu client deep link,
+//!   `https://applink.feishu.cn/client/videochat/open?...`) is the only
+//!   link it carries. Feishu documents no series, no organizer email and
+//!   no attendee email on a VC meeting: `series_id`, `organizer_email`,
+//!   `attendee_emails` are explicit-NULL constants.
 //! - **One note row per document token, by `derive.unpivot`.** The answer
 //!   carries `relatedArtifacts.note_doc_token` (the 智能纪要) and
 //!   `verbatim_doc_token` (the 逐字稿) as sibling keys, Feishu's own object
@@ -392,12 +403,17 @@ mod tests {
             ],
             "every participant who joined, the external one included"
         );
+        // Feishu's meeting read has no `url`; its link is `app_link`.
         assert_eq!(
             utf8(&batch, "url").value(0),
-            "https://vc.example.com/j/100000001"
+            "https://applink.feishu.cn/client/videochat/open?no=100000001"
+        );
+        assert_eq!(
+            utf8(&batch, "calendar_event_id").value(0),
+            "00000000-0000-0000-0000-000000000001_0"
         );
         // What Feishu has no field for is NULL.
-        for column in ["series_id", "organizer_email", "calendar_event_id"] {
+        for column in ["series_id", "organizer_email"] {
             assert!(utf8(&batch, column).is_null(0), "{column}");
         }
         assert!(list(&batch, "attendee_emails").is_null(0));
@@ -405,7 +421,8 @@ mod tests {
 
     #[test]
     fn a_sparse_meeting_converts_with_nulls() {
-        // No topic (null), no end, no host, no url, no participants key:
+        // No topic (null), no end, no host, no app_link, no calendar event,
+        // no participants key:
         // a row with NULLs, not a failed scan.
         let batch = convert_first_page(
             table("meetings"),
@@ -418,6 +435,7 @@ mod tests {
         assert!(timestamps(&batch, "ended_at").is_null(0));
         assert!(utf8(&batch, "organizer_id").is_null(0));
         assert!(utf8(&batch, "url").is_null(0));
+        assert!(utf8(&batch, "calendar_event_id").is_null(0));
         assert!(list(&batch, "attendee_ids").is_null(0));
     }
 

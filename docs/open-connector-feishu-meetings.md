@@ -112,8 +112,8 @@ answers only the member's own meetings, 90 days back.**
 | `organizer_id` | utf8 | `meeting.host_user.id` — the host's open_id |
 | `attendee_emails` | list\<utf8\> | **always NULL** |
 | `attendee_ids` | list\<utf8\> | each `meeting.participants[].id` — who joined, as Feishu returns them |
-| `url` | utf8 | `meeting.url` |
-| `calendar_event_id` | utf8 | **always NULL** — no calendar link on a VC meeting |
+| `url` | utf8 | `meeting.app_link` — a Feishu client deep link (`https://applink.feishu.cn/client/videochat/open?...`); the meeting read has no `url` key |
+| `calendar_event_id` | utf8 | `meeting.calendar_event_id` |
 
 ### `meeting_notes` — `feishu.get_vc_meeting`, `includeArtifacts`
 
@@ -192,6 +192,15 @@ Connector main `8a7d91a2` (2026-11-18), without Feishu credentials:
   `meetingId`+`includeArtifacts`) accepted by the strict schemas, reaching
   the credential wall (`authorization_failed`, HTTP 403 with `data.status`
   401); the retired `queryMode` refused as an input-schema mismatch.
+
+Observed on a real Feishu tenant (2026-12-07): sixteen
+`feishu.get_vc_meeting` runs with `includeParticipants`, all on ended
+meetings, answered a `meeting` whose keys were exactly `app_link`,
+`calendar_event_id`, `create_time`, `end_time`, `host_user`, `id`,
+`is_external_to_operator`, `meeting_no`, `participant_count`,
+`participant_count_accumulated`, `participants`, `start_time`, `status`,
+`topic`. There is no `url` key, so `url` reads `app_link`. Whether a
+meeting still running answers a `url` is not observed.
 
 Settled without a probe, by Feishu's Go SDK (`larksuite/oapi-sdk-go`,
 `service/vc/v1/model.go`, `GetMeetingRespData`): the answer body is
