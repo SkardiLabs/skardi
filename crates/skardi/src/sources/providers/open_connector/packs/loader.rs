@@ -658,6 +658,22 @@ fn validate_derive(table: &SourcePackTable) -> Result<(), String> {
                 ));
             }
         }
+        // Coalesce resolves every path on every row, so a fallback below a
+        // scalar fails the scan even when an earlier path has a value. A
+        // coalesce below its own key is exempt, as a template is: the key
+        // is written only after every path is read, so it reads the wire.
+        for (coalesce_key, paths) in derive.coalesce {
+            if *coalesce_key == key {
+                continue;
+            }
+            if let Some(read) = paths.iter().find(|read| reads_below(read, key)) {
+                return Err(format!(
+                    "{id}: derive coalesce '{coalesce_key}' reads '{read}' below derive {what} \
+                     '{key}', which writes no object; a derived key is read whole (path \
+                     '{key}'), never as a parent"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -3226,6 +3242,18 @@ tables:
         "coalesce: { link: [meeting.url, steps.0] }, explode: { paths: [steps], into: token }",
         "derive coalesce 'link' reads 'steps.0', which derive explode consumes"
     )]
+    #[case::below_the_unpivot_label(
+        "coalesce: { link: [meeting.url, kind.href] }, unpivot: { into: token, label: kind, from: [{ label: notes, path: artifacts.notes }] }",
+        "derive coalesce 'link' reads 'kind.href' below derive unpivot `label` 'kind'"
+    )]
+    #[case::below_the_unpivot_into(
+        "coalesce: { link: [meeting.url, token.href] }, unpivot: { into: token, label: kind, from: [{ label: notes, path: artifacts.notes }] }",
+        "derive coalesce 'link' reads 'token.href' below derive unpivot `into` 'token'"
+    )]
+    #[case::below_the_explode_index(
+        "coalesce: { link: [meeting.url, position.n] }, explode: { paths: [steps], into: token, index: position }",
+        "derive coalesce 'link' reads 'position.n' below derive explode `index` 'position'"
+    )]
     #[case::an_unread_key(
         "coalesce: { unread: [meeting.url, meeting.app_link], link: [meeting.url, meeting.app_link] }",
         "derive writes 'unread', which no column path, no coalesce and no format template reads"
@@ -3250,6 +3278,36 @@ tables:
         ))
         .expect_err(expected);
         assert!(err.contains(expected), "want {expected:?} in: {err}");
+    }
+
+    /// A coalesce may read an unpivot or explode key whole, and may read
+    /// below the explode `into`, whose element may be an object.
+    #[rstest]
+    #[case::the_unpivot_label_whole(
+        "coalesce: { link: [meeting.url, kind] }, unpivot: { into: token, label: kind, from: [{ label: notes, path: artifacts.notes }] }"
+    )]
+    #[case::the_unpivot_into_whole(
+        "coalesce: { link: [meeting.url, token] }, unpivot: { into: token, label: kind, from: [{ label: notes, path: artifacts.notes }] }"
+    )]
+    #[case::the_explode_index_whole(
+        "coalesce: { link: [meeting.url, position] }, explode: { paths: [steps], into: token, index: position }"
+    )]
+    #[case::below_the_explode_into(
+        "coalesce: { link: [meeting.url, token.href] }, explode: { paths: [steps], into: token }"
+    )]
+    fn a_coalesce_reads_derived_keys_whole_and_below_the_explode_into(#[case] derive: &str) {
+        pack_with(&format!(
+            r#"    action: demo.get
+    row_path: "$"
+    row_shape: object
+    pagination: {{ strategy: single_page }}
+    derive: {{ {derive} }}
+    columns:
+      - {{ name: url, path: link, type: utf8, nullable: true }}
+      - {{ name: token, path: token, type: utf8, nullable: true }}
+      - {{ name: kind, path: kind, type: utf8, nullable: true }}"#
+        ))
+        .expect("a whole read, or a read below the explode `into`, loads");
     }
 
     /// A coalesced key holds a scalar or null, so it is read whole; and a

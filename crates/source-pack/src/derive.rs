@@ -1542,24 +1542,14 @@ mod tests {
         ];
         for (meeting, expected_path, expected, expected_kind) in cases {
             let rows = vec![json!({ "meeting": meeting })];
-            match link_derivation().apply("t", &rows, 3).unwrap_err() {
-                OpenConnectorError::RowDerivationFailed {
-                    step,
-                    path,
-                    page,
-                    row,
-                    expected: want,
-                    found,
-                    ..
-                } => {
-                    assert_eq!(step, "coalesce");
-                    assert_eq!(path, expected_path);
-                    assert_eq!((page, row), (3, 0));
-                    assert_eq!(want, expected);
-                    assert_eq!(found, expected_kind);
-                }
-                other => panic!("expected RowDerivationFailed, got {other}"),
-            }
+            let err = link_derivation().apply("t", &rows, 3).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Open Connector row derivation (coalesce) failed for table 't' at path \
+                     '{expected_path}', page 3, row 0: expected {expected}, found {expected_kind}"
+                )
+            );
         }
     }
 

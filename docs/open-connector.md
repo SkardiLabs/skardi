@@ -566,8 +566,8 @@ The steps, run in this fixed order:
 A derived key replaces the wire value of the same name, so a key written
 with a value that is never an object (a non-object constant, a `format`
 key, the explode `index`, the unpivot `into` and `label`, a coalesce key)
-can only be read whole: a column or a `format` placeholder that reads
-below it is refused when the pack loads. The explode `into` key is exempt, because an element
+can only be read whole: a column, a `format` placeholder or a `coalesce`
+path that reads below it is refused when the pack loads. The explode `into` key is exempt, because an element
 may be an object whose fields the columns read. Explode and unpivot are
 also refused on `page_number` and `keyset` tables, and so is a step whose
 listed paths repeat or nest (`payload` and `payload.items`): no answer
