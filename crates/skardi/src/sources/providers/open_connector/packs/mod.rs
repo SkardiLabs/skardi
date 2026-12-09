@@ -10,6 +10,7 @@ pub mod github;
 pub mod gmail;
 pub mod google_drive;
 pub mod lark;
+pub mod microsoft_teams;
 pub mod mock;
 pub mod notion;
 pub mod one_drive;

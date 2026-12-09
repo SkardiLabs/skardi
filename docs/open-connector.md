@@ -62,11 +62,17 @@ gateway **runtime token**.
 > [`derive:` block](#row-derivation-derive); pins captured from a local
 > gateway built from Open Connector main; on a real Feishu tenant only the
 > `meeting` key set of ended meetings has been observed, per the pack doc),
-> and [Zoom](open-connector-zoom.md) (AI Companion meeting summaries as
+> [Zoom](open-connector-zoom.md) (AI Companion meeting summaries as
 > the meeting-minutes contract's `meetings`, `meeting_notes` and
 > `meeting_action_items`, through the same `derive:` block; pins captured
 > from a local gateway built from Open Connector main, live pass against
-> a real Zoom account pending per the pack doc).
+> a real Zoom account pending per the pack doc),
+> and [Microsoft Teams](open-connector-microsoft-teams.md) (held Teams
+> meetings from the member's Outlook calendar as the meeting-minutes
+> contract's `meetings`, invitees by address; first cut, no notes or
+> action items yet; pins captured from a local gateway built from the
+> unmerged open-connector#36, unprobed against a real tenant per the pack
+> doc).
 > Further provider packs (Google Calendar, Jira, …) ship one pack per
 > release per the
 > [design spec](superpowers/specs/2026-07-11-open-connector-integration-design.md);

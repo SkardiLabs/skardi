@@ -1,13 +1,13 @@
 //! The built-in source packs this Skardi build ships, and their tests.
 //!
 //! `skardi-source-pack` owns `SourcePackRegistry`; this owns what goes in it.
-//! The split is content versus machinery: fourteen provider assets are this
+//! The split is content versus machinery: fifteen provider assets are this
 //! binary's choices, and a library that hardcoded them would be making its
 //! consumers' choices too — cloud registers a different set against the same
 //! type.
 //!
 //! The tests came here with the content rather than staying with the type they
-//! call. Every one of them asserts something about the fourteen assets — that
+//! call. Every one of them asserts something about the fifteen assets — that
 //! github's pack is registered, that iteration is in name order, that the
 //! reconciled set matches what the cloud pin carried — which is a fact about
 //! this build, not about a registry.
@@ -20,7 +20,7 @@ use super::packs;
 /// The built-in source packs this Skardi build ships.
 ///
 /// The list lives here rather than in `skardi-source-pack` because it is
-/// CONTENT, not machinery: fourteen provider assets are this binary's choices,
+/// CONTENT, not machinery: fifteen provider assets are this binary's choices,
 /// and a library that hardcoded them would be making its consumers' choices
 /// too. The pack owns `SourcePackRegistry`; callers supply what goes in it,
 /// which is what lets cloud register a different set against the same type.
@@ -58,6 +58,7 @@ pub fn builtin_pack_registry() -> Result<SourcePackRegistry, OpenConnectorError>
         packs::whatsapp::pack()?,
         packs::feishu_meetings::pack()?,
         packs::zoom::pack()?,
+        packs::microsoft_teams::pack()?,
     ])
 }
 
@@ -245,6 +246,7 @@ mod tests {
                 "gmail",
                 "google_drive",
                 "lark",
+                "microsoft_teams",
                 "mock",
                 "notion",
                 "one_drive",
