@@ -133,7 +133,10 @@ skardi mcp
 
 Both MCP bindings — the local `skardi mcp` bridge and the server's `/mcp`
 endpoint — project the same tool surface; [docs/mcp.md](docs/mcp.md) covers
-host setup, auth, the host allowlist, and reverse proxies for both.
+host setup, auth, the host allowlist, and reverse proxies for both. `/mcp` can
+also serve Agent Skills to hosts that implement the MCP Skills extension
+(`--mcp-skills-dir`, unreleased, on main; see
+[Skills over `/mcp`](docs/mcp.md#skills-over-mcp)).
 
 Promoting queries into pipelines is only the simplest form of **Act**. The same ledger supports
 acting on *intentions*: when every weekday morning ends with the same GitHub +
@@ -361,7 +364,7 @@ agents; deploy it next to your data, behind your usual auth.
 | InfluxDB 3 | Read | No | Time series over Arrow Flight SQL | [docs](docs/influxdb/) |
 | S3 / GCS / Azure | Read | No | CSV, Parquet, Lance in object stores | [docs](docs/S3_USAGE.md) |
 | CSV / Parquet | Read | No | Local or remote files | [docs](docs/server.md) |
-| SaaS via Open Connector | Read | Yes | GitHub, Slack, Notion, Feishu, Lark, Gmail, Discord, Outlook, OneDrive, Google Drive, Dropbox, WhatsApp, Feishu meetings, Google Meet packs as stable SQL tables; Slack channel history and Feishu/Lark document text as content tables, with time-window pushdown for incremental scans; pushdown + TTL cache | [docs](docs/open-connector.md) |
+| SaaS via Open Connector | Read | Yes | GitHub, Slack, Notion, Feishu, Lark, Gmail, Discord, Outlook, OneDrive, Google Drive, Dropbox, WhatsApp, Feishu meetings, Zoom, Google Meet packs as stable SQL tables; Slack channel history and Feishu/Lark document text as content tables, with time-window pushdown for incremental scans; pushdown + TTL cache | [docs](docs/open-connector.md) |
 | Documents | Read | No | PDF/Office/ODF/image → per-page Markdown, tables, images; Markdown and plain text read directly, one row per heading or paragraph run; optional empty-text rows | [docs](docs/documents.md) |
 | RSS / Atom | Read | Yes | Feeds as `feeds` + `items`; per-feed TTL cache, fault isolation, un-sandboxed fetch egress | [docs](docs/rss.md) |
 | Obsidian | Read | Yes | Vault as `notes`/`links`/`tags`; frontmatter JSON, resolved link graph, tags (feature `obsidian`) | [docs](docs/obsidian.md) |

@@ -186,6 +186,12 @@ result OCR is performed via an **HTTP OCR engine**: set `ocr_server_url`.
   only when `ocr_server_url` is configured. With no engine, parsing proceeds on
   native text (logged), no error.
 
+Every OCR request for a file carries the header `X-Skardi-Document: <doc_id>`,
+the file's `doc_id` (the same value as the row column: a blake3 hex digest of
+the file's path relative to the source root). An OCR service can use it to
+account its work per file, for example to bound the pages or time one file
+may take; one that ignores it is unaffected.
+
 **The published full image carries no converters.**
 `skardi-server-full` is the only pre-built image with the `documents` feature,
 and it ships PDFium (so PDF parsing and `render_page_images` work out of the

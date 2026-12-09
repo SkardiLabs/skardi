@@ -1,13 +1,13 @@
 //! The built-in source packs this Skardi build ships, and their tests.
 //!
 //! `skardi-source-pack` owns `SourcePackRegistry`; this owns what goes in it.
-//! The split is content versus machinery: fourteen provider assets are this
+//! The split is content versus machinery: fifteen provider assets are this
 //! binary's choices, and a library that hardcoded them would be making its
 //! consumers' choices too — cloud registers a different set against the same
 //! type.
 //!
 //! The tests came here with the content rather than staying with the type they
-//! call. Every one of them asserts something about the fourteen assets — that
+//! call. Every one of them asserts something about the fifteen assets — that
 //! github's pack is registered, that iteration is in name order, that the
 //! reconciled set matches what the cloud pin carried — which is a fact about
 //! this build, not about a registry.
@@ -20,7 +20,7 @@ use super::packs;
 /// The built-in source packs this Skardi build ships.
 ///
 /// The list lives here rather than in `skardi-source-pack` because it is
-/// CONTENT, not machinery: fourteen provider assets are this binary's choices,
+/// CONTENT, not machinery: fifteen provider assets are this binary's choices,
 /// and a library that hardcoded them would be making its consumers' choices
 /// too. The pack owns `SourcePackRegistry`; callers supply what goes in it,
 /// which is what lets cloud register a different set against the same type.
@@ -57,6 +57,7 @@ pub fn builtin_pack_registry() -> Result<SourcePackRegistry, OpenConnectorError>
         packs::google_drive::pack()?,
         packs::whatsapp::pack()?,
         packs::feishu_meetings::pack()?,
+        packs::zoom::pack()?,
         packs::google_meet::pack()?,
     ])
 }
@@ -124,7 +125,15 @@ mod tests {
         // tables, since the shape names how the RESPONSE is read, and the
         // derivation runs after.
         //
-        // `google_meet.meeting_notes` is the sixth: `get_conference_artifacts`
+        // `zoom.meeting_notes` and `zoom.meeting_action_items` are the sixth
+        // and seventh, over the same point read: `get_meeting_summary` takes
+        // one `meetingUuid` and answers the one summary Zoom keeps for that
+        // meeting instance. The response object is the row for the note;
+        // for the items the pack's `derive.explode` turns that one object
+        // into a row per `nextSteps[]` string — still an object-shaped
+        // table, for the same reason.
+        //
+        // `google_meet.meeting_notes` is the eighth: `get_conference_artifacts`
         // takes one conference record `name` and answers `{conferenceRecord,
         // smartNotes}`, the record beside its Gemini notes (the pack's
         // `derive.explode` turns each smart note into one note row). Its
@@ -142,6 +151,8 @@ mod tests {
             "lark.document_content",
             "notion.page_markdown",
             "whatsapp.business_profile",
+            "zoom.meeting_action_items",
+            "zoom.meeting_notes",
         ];
 
         let registry = super::builtin_pack_registry().expect("embedded assets parse");
@@ -248,7 +259,8 @@ mod tests {
                 "one_drive",
                 "outlook",
                 "slack",
-                "whatsapp"
+                "whatsapp",
+                "zoom"
             ]
         );
     }

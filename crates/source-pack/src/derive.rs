@@ -5,7 +5,7 @@
 //! already carried. A pack that must land a provider's answer in a shape
 //! shared with OTHER providers (the meeting-minutes contract: one
 //! `meetings` / `meeting_notes` / `meeting_action_items` shape for Zoom,
-//! Google Meet, Microsoft Teams and Feishu) needs five things no wire key
+//! Google Meet, Microsoft Teams and Feishu) needs six things no wire key
 //! gives it:
 //!
 //! - a **constant** on every row — `provider: zoom`, `kind: summary`, or
@@ -22,18 +22,24 @@
 //!   meeting's notes document and its transcript document as two sibling
 //!   tokens (`note_doc_token`, `verbatim_doc_token`), each one note row of
 //!   its own kind, and an empty token is a document not generated yet, not
-//!   a row.
+//!   a row;
+//! - the **first present** of several fields — Feishu answers a meeting's
+//!   link as `url` on some meetings and only as `app_link` on others, and
+//!   one contract column must carry whichever is there, in a declared
+//!   order of preference.
 //!
-//! A [`RowDerivation`](crate::derive::RowDerivation) declares those five,
+//! A [`RowDerivation`](crate::derive::RowDerivation) declares those six,
 //! and nothing else: no
 //! expressions, no lookups, no reading of prose. It rewrites rows as JSON
 //! and hands them to the SAME converter every other table uses, so a
 //! derived column has the same typing, nullability and error identity as a
 //! wire column. Steps run in a fixed order — skip, explode, unpivot,
-//! constants, format — so a template can read an exploded element's
-//! position or an unpivoted field's label, and a constant can never be
-//! shadowed by a wire key of the same name (derived keys overwrite; the
-//! pack's label is the pack's, not the provider's).
+//! coalesce, constants, format — so a coalesce can read an exploded
+//! element or an unpivoted value, a template can read an exploded
+//! element's position, an unpivoted field's label or a coalesced value,
+//! and a constant can never be shadowed by a wire key of the same name
+//! (derived keys overwrite; the pack's label is the pack's, not the
+//! provider's).
 //!
 //! Pagination never sees derived rows. The scan advances on the RAW page
 //! (its row count and last row), so an explode that yields nothing from a
@@ -135,7 +141,7 @@ pub struct Unpivot {
     pub label: &'static str,
 }
 
-/// The derivation a table declares; see the module doc for the five steps
+/// The derivation a table declares; see the module doc for the six steps
 /// and their order. `Default` is the no-op derivation, which `apply` turns
 /// into a plain clone of the rows — callers check [`Self::is_empty`] to
 /// skip even that.
@@ -152,6 +158,27 @@ pub struct RowDerivation {
     /// on the rows explode yields (the loader refuses a table declaring
     /// both, so in a pack it runs on the source rows).
     pub unpivot: Option<Unpivot>,
+    /// Keys written on every row with the first value present among an
+    /// ordered list of row-relative dotted paths: `link: [meeting.url,
+    /// meeting.app_link]` prefers `url` and falls back to `app_link`.
+    ///
+    /// A path whose value is missing, null or the EMPTY STRING is passed
+    /// over — the same "nothing there" [`Unpivot`] reads, so a provider's
+    /// `""` placeholder never wins over a real value further down the list.
+    /// The first path holding any other scalar supplies the value, written
+    /// as it is (the converter types it, like a wire value); when none does,
+    /// the key is written as null, so a wire key of the same name can never
+    /// show through. Every path is checked, the ones after the chosen value
+    /// included: one holding an array or an object, or crossing a non-object
+    /// parent, fails the scan with its kind, so a drifted fallback is seen
+    /// before the day it is needed.
+    ///
+    /// Coalesce copies a scalar the row already holds and consumes nothing,
+    /// so like `format` it is not charged against [`DeriveBounds`]. It runs
+    /// after explode and unpivot and before constants and format; within the
+    /// step the keys are written in key order, which is why a coalesce may
+    /// not read another coalesce key (the loader refuses it).
+    pub coalesce: &'static [(&'static str, &'static [&'static str])],
     /// Keys written on every row with a literal value, overwriting a wire
     /// key of the same name. `FixedValue::Json(&Value::Null)` spells an
     /// explicit NULL.
@@ -255,14 +282,15 @@ impl RowDerivation {
         self.skip_when_null.is_none()
             && self.explode.is_none()
             && self.unpivot.is_none()
+            && self.coalesce.is_empty()
             && self.constants.is_empty()
             && self.format.is_empty()
     }
 
     /// Every key the derivation writes onto a row, in declaration order:
     /// the explode's `into` and `index`, the unpivot's `into` and `label`,
-    /// then the constants, then the formats. The loader cross-checks these
-    /// against the table's columns.
+    /// then the coalesce keys, then the constants, then the formats. The
+    /// loader cross-checks these against the table's columns.
     pub fn written_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
         if let Some(explode) = &self.explode {
@@ -273,6 +301,7 @@ impl RowDerivation {
             keys.push(unpivot.into);
             keys.push(unpivot.label);
         }
+        keys.extend(self.coalesce.iter().map(|(key, _)| *key));
         keys.extend(self.constants.iter().map(|(key, _)| *key));
         keys.extend(self.format.iter().map(|(key, _)| *key));
         keys
@@ -479,6 +508,12 @@ impl RowDerivation {
                 }
             };
             for mut row in derived {
+                for (key, paths) in self.coalesce {
+                    let chosen = coalesce(&row, paths).map_err(|(path, expected, found)| {
+                        fail("coalesce", path, expected, &found)
+                    })?;
+                    row.insert(key.to_string(), chosen);
+                }
                 for (key, value) in self.constants {
                     row.insert(key.to_string(), value.to_json());
                 }
@@ -619,6 +654,30 @@ fn resolve<'a>(row: &'a Map<String, Value>, path: &str) -> Result<Option<&'a Val
         };
     }
     Ok(Some(current))
+}
+
+/// The first value present among `paths` on one row, or null. Every path
+/// is resolved, so a drifted one fails even when an earlier path supplied
+/// the value; `Err((path, expected, kind))` names the first that drifted.
+fn coalesce(
+    row: &Map<String, Value>,
+    paths: &[&'static str],
+) -> Result<Value, (&'static str, &'static str, String)> {
+    let mut chosen: Option<&Value> = None;
+    for &path in paths {
+        match resolve(row, path) {
+            Ok(None) => {}
+            Ok(Some(Value::String(text))) if text.is_empty() => {}
+            Ok(Some(value @ (Value::String(_) | Value::Number(_) | Value::Bool(_)))) => {
+                if chosen.is_none() {
+                    chosen = Some(value);
+                }
+            }
+            Ok(Some(other)) => return Err((path, "a scalar", json_kind(other).to_string())),
+            Err(found) => return Err((path, "an object parent", found)),
+        }
+    }
+    Ok(chosen.cloned().unwrap_or(Value::Null))
 }
 
 /// The placeholder paths of a template, in order, or why the template is
@@ -1380,6 +1439,144 @@ mod tests {
             .unwrap();
         assert_eq!(out[0]["note_key"], "m-1#notes#doc-notes");
     }
+
+    fn link_derivation() -> RowDerivation {
+        RowDerivation {
+            coalesce: &[("link", &["meeting.url", "meeting.app_link"])],
+            ..RowDerivation::default()
+        }
+    }
+
+    fn link_of(meeting: Value) -> Value {
+        let rows = vec![json!({ "meeting": meeting })];
+        let mut out = link_derivation().apply("t", &rows, 1).unwrap();
+        assert_eq!(out.len(), 1, "coalesce never adds or drops a row");
+        out.remove(0)
+    }
+
+    #[test]
+    fn coalesce_writes_the_first_present_value_in_declared_order() {
+        let url = "https://vc.example.com/j/1";
+        let app_link = "https://applink.example.com/1";
+        let cases = [
+            ("first path only", json!({ "url": url }), json!(url)),
+            (
+                "first path wins over the second",
+                json!({ "url": url, "app_link": app_link }),
+                json!(url),
+            ),
+            (
+                "second path only",
+                json!({ "app_link": app_link }),
+                json!(app_link),
+            ),
+            (
+                "a null first path falls through",
+                json!({ "url": null, "app_link": app_link }),
+                json!(app_link),
+            ),
+            (
+                "an empty first path falls through",
+                json!({ "url": "", "app_link": app_link }),
+                json!(app_link),
+            ),
+            (
+                "a non-string scalar is kept as it is",
+                json!({ "url": 7, "app_link": app_link }),
+                json!(7),
+            ),
+            ("neither path is null", json!({ "id": "m-1" }), Value::Null),
+            (
+                "only empty strings is null",
+                json!({ "url": "", "app_link": "" }),
+                Value::Null,
+            ),
+        ];
+        for (case, meeting, expected) in cases {
+            let row = link_of(meeting);
+            assert_eq!(row.get("link"), Some(&expected), "{case}");
+        }
+    }
+
+    #[test]
+    fn coalesce_overwrites_a_wire_key_and_keeps_the_paths_it_read() {
+        let rows = vec![json!({
+            "link": "spoofed",
+            "meeting": {"app_link": "https://applink.example.com/1"},
+        })];
+        let out = link_derivation().apply("t", &rows, 1).unwrap();
+        assert_eq!(out[0]["link"], "https://applink.example.com/1");
+        // Nothing is consumed: the source value stays where it was.
+        assert_eq!(
+            out[0]["meeting"]["app_link"],
+            "https://applink.example.com/1"
+        );
+        let rows = vec![json!({"link": "spoofed", "meeting": {}})];
+        let out = link_derivation().apply("t", &rows, 1).unwrap();
+        assert!(
+            out[0].get("link").is_some_and(Value::is_null),
+            "with nothing present the wire key does not show through"
+        );
+        assert_eq!(link_derivation().written_keys(), vec!["link"]);
+        assert!(!link_derivation().is_empty());
+    }
+
+    #[test]
+    fn coalesce_fails_with_the_kind_on_a_drifted_path() {
+        // The array case drifts the SECOND path while the first still
+        // supplies the value: every path is checked on every row.
+        let cases = [
+            (
+                json!({ "url": { "href": "x" } }),
+                "meeting.url",
+                "a scalar",
+                "an object",
+            ),
+            (
+                json!({ "url": "https://vc.example.com/j/1", "app_link": ["x"] }),
+                "meeting.app_link",
+                "a scalar",
+                "an array",
+            ),
+            (json!("m-1"), "meeting.url", "an object parent", "a string"),
+        ];
+        for (meeting, expected_path, expected, expected_kind) in cases {
+            let rows = vec![json!({ "meeting": meeting })];
+            let err = link_derivation().apply("t", &rows, 3).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Open Connector row derivation (coalesce) failed for table 't' at path \
+                     '{expected_path}', page 3, row 0: expected {expected}, found {expected_kind}"
+                )
+            );
+        }
+    }
+
+    /// The fixed order: coalesce reads what unpivot wrote, and format reads
+    /// what coalesce wrote.
+    #[test]
+    fn coalesce_runs_after_unpivot_and_before_format() {
+        let derivation = RowDerivation {
+            coalesce: &[("best", &["missing", "doc_token"])],
+            format: &[("note_key", "{kind}:{best}")],
+            ..artifacts_derivation()
+        };
+        let out = derivation
+            .apply(
+                "t",
+                &[meeting_answer(json!({"note_doc_token": "doc-notes"}))],
+                1,
+            )
+            .unwrap();
+        assert_eq!(out[0]["best"], "doc-notes");
+        assert_eq!(out[0]["note_key"], "notes:doc-notes");
+        assert_eq!(
+            derivation.written_keys(),
+            vec!["doc_token", "kind", "best", "provider", "note_key"]
+        );
+    }
+
     fn explode_steps() -> RowDerivation {
         RowDerivation {
             explode: Some(Explode {

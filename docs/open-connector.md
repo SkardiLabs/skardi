@@ -58,15 +58,20 @@ gateway **runtime token**.
 > [Feishu meetings](open-connector-feishu-meetings.md) (VC meetings
 > and the 智能纪要 / 逐字稿 documents Feishu wrote for them, as the
 > meeting-minutes contract's `meetings` and `meeting_notes` beside a
-> `meeting_search` listing — the first pack to use the loader's
+> `meeting_search` listing, through the loader's
 > [`derive:` block](#row-derivation-derive); pins captured from a local
-> gateway built from Open Connector main, no real Feishu tenant read yet
-> per the pack doc),
+> gateway built from Open Connector main; on a real Feishu tenant only the
+> `meeting` key set of ended meetings has been observed, per the pack doc),
+> and [Zoom](open-connector-zoom.md) (AI Companion meeting summaries as
+> the meeting-minutes contract's `meetings`, `meeting_notes` and
+> `meeting_action_items`, through the same `derive:` block; pins captured
+> from a local gateway built from Open Connector main, live pass against
+> a real Zoom account pending per the pack doc),
 > and [Google Meet](open-connector-google-meet.md) (the conferences a user
 > organized and the Gemini notes Docs Google wrote for them, as the
-> meeting-minutes contract's `meetings` and `meeting_notes`; pins
-> captured from a local gateway built from Open Connector, no real Google
-> account read yet per the pack doc).
+> meeting-minutes contract's `meetings` and `meeting_notes`, through the
+> same `derive:` block; pins captured from a local gateway built from Open
+> Connector main, no real Google account read yet per the pack doc).
 > Further provider packs (Google Calendar, Jira, …) ship one pack per
 > release per the
 > [design spec](superpowers/specs/2026-07-11-open-connector-integration-design.md);
@@ -513,7 +518,7 @@ contract's tables, which every meeting pack writes with the same column
 names — also needs rows and keys the wire does not carry: a `provider`
 label on every row, an explicit NULL for a column the tool has no field
 for, one row per element of a list, an identity formatted from several
-fields. A table declares those in a `derive:` block. It runs after a
+fields, the first of several fields that carries a value. A table declares those in a `derive:` block. It runs after a
 page's rows are extracted and before the ordinary converter reads them,
 in the scan shared by the engine and its other consumers, so a derived
 column has the same typing, nullability and error identity as a wire
@@ -545,6 +550,16 @@ The steps, run in this fixed order:
   or object fails the scan with its kind, checked for every field before
   any row is yielded. Unpivot consumes its paths as explode does, and a
   table cannot declare both.
+- `coalesce: { key: [path, path, …] }` — a key written with the first
+  value present among the listed paths, in the order written (the Feishu
+  meetings pack's link: `url`, else `app_link`). A path that is missing,
+  null or the empty string is passed over, as unpivot treats it; when none
+  is present the key is written as null. Every path is checked on every
+  row, so one holding an array or object, or crossing a non-object parent,
+  fails the scan with its kind even when an earlier path supplied the
+  value. A coalesce needs two or more paths, consumes nothing, and may not
+  read a path explode or unpivot consumed, another coalesce key, a
+  constant or a `format` key.
 - `constants: { key: literal }` — keys written on every row, `null`
   allowed; a derived key always wins over a wire key of the same name.
 - `format: { key: "…{path}…" }` — a key rendered from a template over the
@@ -555,9 +570,9 @@ The steps, run in this fixed order:
 
 A derived key replaces the wire value of the same name, so a key written
 with a value that is never an object (a non-object constant, a `format`
-key, the explode `index`, the unpivot `into` and `label`) can only be read
-whole: a column or a `format` placeholder that reads below it is refused
-when the pack loads. The explode `into` key is exempt, because an element
+key, the explode `index`, the unpivot `into` and `label`, a coalesce key)
+can only be read whole: a column, a `format` placeholder or a `coalesce`
+path that reads below it is refused when the pack loads. The explode `into` key is exempt, because an element
 may be an object whose fields the columns read. Explode and unpivot are
 also refused on `page_number` and `keyset` tables, and so is a step whose
 listed paths repeat or nest (`payload` and `payload.items`): no answer

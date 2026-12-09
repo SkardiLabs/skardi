@@ -33,8 +33,17 @@
 //! contracts under `fixtures/feishu_meetings/contracts/` were captured
 //! there.
 //!
-//! **UNPROBED: no real Feishu tenant has been read.** Every row-shape fact
-//! below comes from Feishu's API reference (`GET /vc/v1/meetings/:id` and
+//! **Observed on a real tenant: the `meeting` key set, on ENDED meetings
+//! only; the rest is UNPROBED.** Sixteen real `feishu.get_vc_meeting`
+//! runs with `includeParticipants`, all on ended meetings (2026-12-07),
+//! answered a `meeting` whose keys were exactly `app_link`,
+//! `calendar_event_id`, `create_time`, `end_time`, `host_user`, `id`,
+//! `is_external_to_operator`, `meeting_no`, `participant_count`,
+//! `participant_count_accumulated`, `participants`, `start_time`,
+//! `status`, `topic` — no `url` — and `meeting.json` carries that key set
+//! with invented values. A meeting in progress, the search, and the
+//! `includeArtifacts` (notes) answer are still unprobed. Every other
+//! row-shape fact below comes from Feishu's API reference (`GET /vc/v1/meetings/:id` and
 //! `POST /vc/v1/meetings/search`, read 2026-11-18), Feishu's Go SDK
 //! (`larksuite/oapi-sdk-go`, `service/vc/v1/model.go`) and the executor
 //! source. `meeting` and each search item are declared LOOSE (objects with
@@ -87,10 +96,20 @@
 //!   `start_time`/`end_time` → the times (`timestamp_s_string_utc`),
 //!   `host_user.id` (an open_id under the default `user_id_type`) →
 //!   `organizer_id`, each `participants[].id` → `attendee_ids` (who joined,
-//!   as Feishu returns them; no name, no email), `url` → `url`. Feishu
-//!   documents no series, no organizer email, no attendee email and no
-//!   calendar link on a VC meeting: `series_id`, `organizer_email`,
-//!   `attendee_emails`, `calendar_event_id` are explicit-NULL constants.
+//!   as Feishu returns them; no name, no email), `calendar_event_id` →
+//!   `calendar_event_id`, and `url` → `url`, else `app_link` → `url`.
+//!   Feishu documents no series, no organizer email and no attendee email
+//!   on a VC meeting: `series_id`, `organizer_email`, `attendee_emails` are
+//!   explicit-NULL constants.
+//! - **The link prefers `url` over `app_link`, by `derive.coalesce`.**
+//!   Feishu's reference documents `url` as the meeting link (会议链接, a
+//!   `vc.feishu.cn/j/...` join link) and shows it on a meeting in progress,
+//!   with no `app_link`; every ended meeting read for real had no `url` and
+//!   carried `app_link`, a Feishu client deep link
+//!   (`https://applink.feishu.cn/client/videochat/open?...`). The join link
+//!   is the better link wherever Feishu gives one, so `url` is first and
+//!   `app_link` the fallback; neither present (or both `""`) is NULL. The
+//!   `coalesce` step was added to the loader for this column.
 //! - **One note row per document token, by `derive.unpivot`.** The answer
 //!   carries `relatedArtifacts.note_doc_token` (the 智能纪要) and
 //!   `verbatim_doc_token` (the 逐字稿) as sibling keys, Feishu's own object
@@ -202,9 +221,14 @@
 //! 14. The two field scopes are grantable on a user-OAuth custom app
 //!     without tenant-admin approval. Probe: at install.
 //! 15. Lark's `lark.*` twins answer the same shapes. Probe: a Lark tenant.
+//! 16. A meeting in progress answers `url` (the reference's example, with
+//!     no `app_link`), so the link column carries the join link while the
+//!     meeting runs. Probe: the meeting read during a meeting.
 //!
-//! The fixtures are SYNTHETIC: shaped by Feishu's reference and the
-//! executor source, with invented ids (`7000000000000000001`), open_ids
+//! The fixtures are SYNTHETIC: `meeting.json` carries the key set observed
+//! on ended meetings, `meeting_in_progress.json` the reference's in-progress
+//! example, the rest is shaped by Feishu's reference and the executor
+//! source; every value is invented — ids (`7000000000000000001`), open_ids
 //! (`ou_000…001`), tokens (`docx_synthetic_notes_0001`) and topics
 //! ("Weekly sync"). No real Feishu data appears anywhere in this pack;
 //! meetings and their documents are customer content and the live pass
@@ -347,9 +371,9 @@ mod tests {
         serde_json::from_str(text).expect("fixture parses")
     }
 
-    // ── Contract tests: SYNTHETIC fixtures shaped by Feishu's reference and
-    // the executor source (no live Feishu data exists for this pack — the
-    // module doc says so). They pin the conversion contract per the
+    // ── Contract tests: SYNTHETIC fixtures with invented values, shaped by
+    // the observed `meeting` key set, Feishu's reference and the executor
+    // source (the module doc says which is which). They pin the conversion contract per the
     // admission gate: null-bearing, nested, extra-field, empty, and
     // schema-mismatch — plus the derivation the contract shape needs. ─
 
@@ -392,12 +416,17 @@ mod tests {
             ],
             "every participant who joined, the external one included"
         );
+        // An ended meeting has no `url`; its link falls back to `app_link`.
         assert_eq!(
             utf8(&batch, "url").value(0),
-            "https://vc.example.com/j/100000001"
+            "https://applink.feishu.cn/client/videochat/open?no=100000001"
+        );
+        assert_eq!(
+            utf8(&batch, "calendar_event_id").value(0),
+            "00000000-0000-0000-0000-000000000001_0"
         );
         // What Feishu has no field for is NULL.
-        for column in ["series_id", "organizer_email", "calendar_event_id"] {
+        for column in ["series_id", "organizer_email"] {
             assert!(utf8(&batch, column).is_null(0), "{column}");
         }
         assert!(list(&batch, "attendee_emails").is_null(0));
@@ -405,7 +434,8 @@ mod tests {
 
     #[test]
     fn a_sparse_meeting_converts_with_nulls() {
-        // No topic (null), no end, no host, no url, no participants key:
+        // No topic (null), no end, no host, no app_link, no calendar event,
+        // no participants key:
         // a row with NULLs, not a failed scan.
         let batch = convert_first_page(
             table("meetings"),
@@ -418,7 +448,39 @@ mod tests {
         assert!(timestamps(&batch, "ended_at").is_null(0));
         assert!(utf8(&batch, "organizer_id").is_null(0));
         assert!(utf8(&batch, "url").is_null(0));
+        assert!(utf8(&batch, "calendar_event_id").is_null(0));
         assert!(list(&batch, "attendee_ids").is_null(0));
+    }
+
+    #[test]
+    fn the_meeting_link_prefers_url_and_falls_back_to_app_link() {
+        // A meeting in progress, as Feishu's reference shows it: `url` and
+        // no `app_link`.
+        let in_progress = fixture(include_str!(
+            "fixtures/feishu_meetings/meeting_in_progress.json"
+        ));
+        let batch = convert_first_page(table("meetings"), &in_progress);
+        assert_eq!(
+            utf8(&batch, "url").value(0),
+            "https://vc.example.com/j/100000004"
+        );
+        // Both present: `url` wins.
+        let mut both = fixture(include_str!("fixtures/feishu_meetings/meeting.json"));
+        both["meeting"]["url"] = json!("https://vc.example.com/j/100000001");
+        let batch = convert_first_page(table("meetings"), &both);
+        assert_eq!(
+            utf8(&batch, "url").value(0),
+            "https://vc.example.com/j/100000001"
+        );
+        // An empty `url` is nothing there: `app_link` still answers.
+        both["meeting"]["url"] = json!("");
+        let batch = convert_first_page(table("meetings"), &both);
+        assert_eq!(
+            utf8(&batch, "url").value(0),
+            "https://applink.feishu.cn/client/videochat/open?no=100000001"
+        );
+        // `app_link` alone is `meetings_fixture_converts_with_the_contract_columns`;
+        // neither is `a_sparse_meeting_converts_with_nulls`.
     }
 
     #[test]
@@ -431,10 +493,15 @@ mod tests {
                 "meeting": {"id": "m-1", "start_time": "1793610000"},
                 "provider": "spoofed",
                 "series_id": "wrong",
+                "link": "https://spoofed.example.com",
             }),
         );
         assert_eq!(utf8(&batch, "provider").value(0), PROVIDER);
         assert!(utf8(&batch, "series_id").is_null(0));
+        assert!(
+            utf8(&batch, "url").is_null(0),
+            "the coalesced link is written even when no path is present"
+        );
     }
 
     #[test]

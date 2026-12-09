@@ -39,7 +39,9 @@
         "notes": ""
       },
       "saved_by_agent": "claude-code",
-      "updated_at": "2026-11-08T10:30:00Z"
+      "updated_at": "2026-11-08T10:30:00Z",
+      "created_at": "2026-11-07T15:40:00Z",
+      "saved_in_session": "6f1c2b9e-claude-session"
     },
     {
       "anchor": "url:github.com/SkardiLabs/skardi-cloud/issues/1400",
@@ -71,6 +73,9 @@
       },
       "saved_by_agent": "codex",
       "updated_at": "2026-11-06T08:00:00Z",
+      "created_at": "2026-11-05T09:00:00Z",
+      "shared_at": "2026-11-06T08:05:00Z",
+      "author_name": "Bo Chen",
       "parent": "label:audit-compliance"
     }
   ],
