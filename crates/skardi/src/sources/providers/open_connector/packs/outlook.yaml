@@ -110,10 +110,11 @@ tables:
       - { name: from_name, path: from.emailAddress.name, type: utf8, nullable: true }
       - { name: sender_address, path: sender.emailAddress.address, type: utf8, nullable: true }
       - { name: sender_name, path: sender.emailAddress.name, type: utf8, nullable: true }
-      # Recipient lists are [{emailAddress: {address, name}}] — one key
-      # level deeper than utf8_list_from_object_key can pluck. Extending
-      # the plucker to nested paths was considered and rejected (an
-      # engine surface for one column shape); json loses only ergonomics.
+      # Recipient lists are [{emailAddress: {address, name}}]. They stayed
+      # json when utf8_list_from_object_key plucked one key level only;
+      # it now takes a dotted key (`emailAddress.address`, as the Teams
+      # pack reads attendees), but moving these columns to it changes
+      # their type for existing readers, so that is its own change.
       - { name: to_recipients, path: toRecipients, type: json, nullable: true }
       - { name: cc_recipients, path: ccRecipients, type: json, nullable: true }
       - { name: bcc_recipients, path: bccRecipients, type: json, nullable: true }

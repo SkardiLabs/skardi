@@ -1,0 +1,207 @@
+{
+  "type": "object",
+  "properties": {
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Event ID. calendarView expands recurring meetings, so each occurrence has its own ID."
+          },
+          "iCalUId": {
+            "type": "string",
+            "description": "Event ID shared by every calendar holding the event. It differs for each occurrence of a recurring series."
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "Event subject."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Event subject."
+          },
+          "start": {
+            "type": "object",
+            "properties": {
+              "dateTime": {
+                "type": "string",
+                "description": "Date and time, in the timeZone below."
+              },
+              "timeZone": {
+                "type": "string",
+                "description": "Time zone of dateTime; UTC for this provider's calendar reads."
+              }
+            },
+            "additionalProperties": true,
+            "description": "Microsoft Graph dateTimeTimeZone value."
+          },
+          "end": {
+            "type": "object",
+            "properties": {
+              "dateTime": {
+                "type": "string",
+                "description": "Date and time, in the timeZone below."
+              },
+              "timeZone": {
+                "type": "string",
+                "description": "Time zone of dateTime; UTC for this provider's calendar reads."
+              }
+            },
+            "additionalProperties": true,
+            "description": "Microsoft Graph dateTimeTimeZone value."
+          },
+          "isOnlineMeeting": {
+            "type": "boolean",
+            "description": "Whether the event carries online meeting details."
+          },
+          "onlineMeeting": {
+            "type": "object",
+            "properties": {
+              "joinUrl": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Join URL of the Teams meeting."
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "joinUrl"
+            ],
+            "description": "Online meeting details of the event."
+          },
+          "onlineMeetingProvider": {
+            "const": "teamsForBusiness",
+            "type": "string",
+            "description": "Online meeting provider of the event."
+          },
+          "isCancelled": {
+            "const": false,
+            "type": "boolean",
+            "description": "Always false: canceled events are left out."
+          },
+          "type": {
+            "type": "string",
+            "description": "Event type: singleInstance, occurrence, exception, or seriesMaster."
+          },
+          "seriesMasterId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "ID of the series master for an occurrence, or null for a single event."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ID of the series master for an occurrence, or null for a single event."
+          },
+          "organizer": {
+            "type": "object",
+            "properties": {
+              "emailAddress": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Display name."
+                  },
+                  "address": {
+                    "type": "string",
+                    "description": "Email address."
+                  }
+                },
+                "additionalProperties": true,
+                "description": "Microsoft Graph email address."
+              }
+            },
+            "additionalProperties": true,
+            "description": "Event organizer."
+          },
+          "attendees": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "required, optional, or resource."
+                },
+                "emailAddress": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "Display name."
+                    },
+                    "address": {
+                      "type": "string",
+                      "description": "Email address."
+                    }
+                  },
+                  "additionalProperties": true,
+                  "description": "Microsoft Graph email address."
+                },
+                "status": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "description": "A Microsoft Graph object."
+                }
+              },
+              "additionalProperties": true,
+              "description": "Event attendee."
+            },
+            "description": "Event attendees."
+          },
+          "startUtc": {
+            "type": "string",
+            "description": "Start time in UTC, RFC 3339 with Z, to the second, such as 2026-11-02T09:00:00Z.",
+            "format": "date-time"
+          },
+          "endUtc": {
+            "type": "string",
+            "description": "End time in UTC, RFC 3339 with Z, to the second, such as 2026-11-02T09:45:00Z.",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": true,
+        "required": [
+          "id",
+          "start",
+          "end",
+          "onlineMeetingProvider",
+          "onlineMeeting",
+          "isCancelled",
+          "startUtc",
+          "endUtc"
+        ],
+        "description": "A held Microsoft Teams meeting from the calendar: a Microsoft Graph calendar event with UTC start and end times added."
+      },
+      "description": "Microsoft Graph events results."
+    },
+    "nextLink": {
+      "anyOf": [
+        {
+          "type": "string",
+          "description": "Next-page URL, or null when no page remains."
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Next-page URL, or null when no page remains."
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "events",
+    "nextLink"
+  ],
+  "description": "Paginated Microsoft Teams response."
+}

@@ -19,7 +19,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::DateTime;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::error::OpenConnectorError;
 use super::row_path::RowPath;
@@ -302,7 +302,8 @@ impl RowConverter {
 
     /// Convert a list column. With `pluck: None` elements must be strings;
     /// with `pluck: Some(key)` elements must be objects carrying a string
-    /// under `key` (the flattened value).
+    /// under `key` (the flattened value), where a dotted `key` is a path of
+    /// object keys inside the element (see [`pluck_key`]).
     fn convert_string_list(
         &self,
         field: &CompiledField,
@@ -349,10 +350,10 @@ impl RowConverter {
                     },
                     Some(key) => match item {
                         Value::Null => None,
-                        Value::Object(object) => match object.get(key) {
-                            Some(Value::Null) => None,
-                            Some(Value::String(text)) => Some(text.as_str()),
-                            Some(other) => {
+                        Value::Object(object) => match pluck_key(object, key) {
+                            Ok(Value::Null) => None,
+                            Ok(Value::String(text)) => Some(text.as_str()),
+                            Ok(other) => {
                                 return Err(self.failure(
                                     field,
                                     page,
@@ -360,13 +361,8 @@ impl RowConverter {
                                     &format!("array element whose '{key}' is {}", json_kind(other)),
                                 ));
                             }
-                            None => {
-                                return Err(self.failure(
-                                    field,
-                                    page,
-                                    row_index,
-                                    &format!("array element without key '{key}'"),
-                                ));
+                            Err(found) => {
+                                return Err(self.failure(field, page, row_index, &found));
                             }
                         },
                         other => {
@@ -405,6 +401,38 @@ impl RowConverter {
             found: found.to_string(),
         }
     }
+}
+
+/// The value a `utf8_list_from_object_key` key names inside one array
+/// element. A dotted key (`emailAddress.address`) walks object keys; a key
+/// with no dot is one lookup, as it always was. Where the path does not
+/// resolve — a segment missing, or a parent on the way that is not an
+/// object (JSON null included) — the answer is the described failure a
+/// missing top-level key has always had: an element's absence is never
+/// read as a null item.
+fn pluck_key<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a Value, String> {
+    let mut segments = key.split('.');
+    let first = segments.next().unwrap_or(key);
+    let mut value = object
+        .get(first)
+        .ok_or_else(|| format!("array element without key '{key}'"))?;
+    let mut walked = first.len();
+    for segment in segments {
+        let parent = &key[..walked];
+        value = match value {
+            Value::Object(inner) => inner
+                .get(segment)
+                .ok_or_else(|| format!("array element without key '{key}'"))?,
+            other => {
+                return Err(format!(
+                    "array element whose '{parent}' is {}, so '{key}' does not resolve",
+                    json_kind(other)
+                ));
+            }
+        };
+        walked += 1 + segment.len();
+    }
+    Ok(value)
 }
 
 /// Project `cells` through `convert`, mapping JSON null to Arrow null for
@@ -762,6 +790,176 @@ mod tests {
                 ),
                 "expected found={found}, got {err}"
             );
+        }
+    }
+
+    /// A one-column converter plucking `key` from each element of `list`.
+    fn plucker(key: &'static str) -> RowConverter {
+        RowConverter::new(&[FieldMapping {
+            name: "list",
+            path: "list",
+            field_type: FieldType::Utf8ListFromObjectKey(key),
+            nullable: true,
+        }])
+        .expect("the mapping compiles")
+    }
+
+    /// Each row's list cell: `None` for a NULL list, else its items.
+    fn plucked(batch: &RecordBatch) -> Vec<Option<Vec<Option<String>>>> {
+        let lists = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::ListArray>()
+            .expect("a list column");
+        (0..lists.len())
+            .map(|row| {
+                (!lists.is_null(row)).then(|| {
+                    let cell = lists.value(row);
+                    let strings = cell
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("a list of strings");
+                    (0..strings.len())
+                        .map(|i| (!strings.is_null(i)).then(|| strings.value(i).to_string()))
+                        .collect()
+                })
+            })
+            .collect()
+    }
+
+    fn found_of(err: OpenConnectorError) -> (usize, String) {
+        match err {
+            OpenConnectorError::ConversionFailed { row, found, .. } => (row, found),
+            other => panic!("expected ConversionFailed, got {other}"),
+        }
+    }
+
+    #[test]
+    fn string_list_plucks_a_dotted_key() {
+        // Graph's attendee and recipient shape: the string sits one object
+        // deeper than the element, `[{emailAddress: {address, name}}]`.
+        let batch = plucker("emailAddress.address")
+            .convert(
+                &[
+                    json!({"list": [
+                        {"type": "required", "emailAddress": {"name": "A", "address": "a@example.com"}},
+                        {"emailAddress": {"address": "b@example.com"}},
+                        {"emailAddress": {"address": null}},
+                        null,
+                    ]}),
+                    json!({"list": []}),
+                    json!({"list": null}),
+                    json!({}),
+                ],
+                1,
+            )
+            .expect("every element resolves");
+        assert_eq!(
+            plucked(&batch),
+            vec![
+                Some(vec![
+                    Some("a@example.com".to_string()),
+                    Some("b@example.com".to_string()),
+                    None,
+                    None,
+                ]),
+                Some(vec![]),
+                None,
+                None,
+            ],
+            "a null leaf and a null element are null items, as with a top-level key"
+        );
+
+        // A leaf of the wrong kind names the whole dotted key.
+        let err = plucker("emailAddress.address")
+            .convert(&[json!({"list": [{"emailAddress": {"address": 7}}]})], 1)
+            .expect_err("a number where the string was must fail");
+        assert_eq!(
+            found_of(err),
+            (
+                0,
+                "array element whose 'emailAddress.address' is a number".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn string_list_top_level_key_is_unchanged() {
+        // A key without a dot is one lookup in the element, with every
+        // outcome it had before dotted keys existed: the string, a null
+        // item for a JSON null, and the same described failures.
+        let batch = plucker("name")
+            .convert(
+                &[json!({"list": [
+                    {"name": "bug", "emailAddress": {"name": "nested"}},
+                    {"name": null},
+                    null,
+                ]})],
+                1,
+            )
+            .expect("converts");
+        assert_eq!(
+            plucked(&batch),
+            vec![Some(vec![Some("bug".to_string()), None, None])]
+        );
+        for (bad, found) in [
+            (
+                json!({"list": [{"label": "bug"}]}),
+                "array element without key 'name'",
+            ),
+            (
+                json!({"list": [{"name": {"text": "bug"}}]}),
+                "array element whose 'name' is an object",
+            ),
+            (json!({"list": ["bug"]}), "a string array element"),
+        ] {
+            let err = plucker("name")
+                .convert(&[bad], 1)
+                .expect_err("shape drift fails");
+            assert_eq!(found_of(err), (0, found.to_string()));
+        }
+    }
+
+    #[test]
+    fn string_list_dotted_key_missing_on_one_element() {
+        // Where the dotted path does not resolve on one element, the scan
+        // fails as a missing top-level key always has: a ConversionFailed
+        // naming the row and the key, never a silently shorter or null
+        // list. That holds whether the leaf, the parent, or the parent's
+        // object-ness is what is missing.
+        let good = json!({"emailAddress": {"address": "a@example.com"}});
+        for (bad, found) in [
+            (
+                json!({"emailAddress": {"name": "No address"}}),
+                "array element without key 'emailAddress.address'".to_string(),
+            ),
+            (
+                json!({"type": "required"}),
+                "array element without key 'emailAddress.address'".to_string(),
+            ),
+            (
+                json!({"emailAddress": null}),
+                "array element whose 'emailAddress' is null, so 'emailAddress.address' \
+                 does not resolve"
+                    .to_string(),
+            ),
+            (
+                json!({"emailAddress": "a@example.com"}),
+                "array element whose 'emailAddress' is a string, so 'emailAddress.address' \
+                 does not resolve"
+                    .to_string(),
+            ),
+        ] {
+            let err = plucker("emailAddress.address")
+                .convert(
+                    &[
+                        json!({"list": [good.clone()]}),
+                        json!({"list": [good.clone(), bad, good.clone()]}),
+                    ],
+                    1,
+                )
+                .expect_err("one unresolved element fails the conversion");
+            assert_eq!(found_of(err), (1, found), "the second row is named");
         }
     }
 

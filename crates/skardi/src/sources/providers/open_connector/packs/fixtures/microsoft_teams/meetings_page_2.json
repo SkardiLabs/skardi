@@ -1,0 +1,36 @@
+{
+  "events": [
+    {
+      "@odata.etag": "W/\"synthetic-etag-0004\"",
+      "id": "AAMkAGSyntheticEvent0004=",
+      "iCalUId": "040000008200E00074C5B7101A82E0080000000000000000000000000000000000000004",
+      "subject": null,
+      "start": {
+        "dateTime": "2026-11-12T15:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-11-12T15:20:00.0000000",
+        "timeZone": "UTC"
+      },
+      "isOnlineMeeting": true,
+      "onlineMeeting": {
+        "joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_synthetic0004%40thread.v2/0"
+      },
+      "onlineMeetingProvider": "teamsForBusiness",
+      "isCancelled": false,
+      "type": "singleInstance",
+      "seriesMasterId": null,
+      "organizer": {
+        "emailAddress": {
+          "name": "Olive Organizer",
+          "address": "olive@example.com"
+        }
+      },
+      "attendees": [],
+      "startUtc": "2026-11-12T15:00:00Z",
+      "endUtc": "2026-11-12T15:20:00Z"
+    }
+  ],
+  "nextLink": null
+}

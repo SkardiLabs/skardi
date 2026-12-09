@@ -1,0 +1,167 @@
+{
+  "events": [
+    {
+      "@odata.etag": "W/\"synthetic-etag-0001\"",
+      "id": "AAMkAGSyntheticEvent0001=",
+      "iCalUId": "040000008200E00074C5B7101A82E0080000000000000000000000000000000000000001",
+      "subject": "Design review",
+      "start": {
+        "dateTime": "2026-11-02T09:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-11-02T09:45:00.0000000",
+        "timeZone": "UTC"
+      },
+      "isOnlineMeeting": true,
+      "onlineMeeting": {
+        "joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_synthetic0001%40thread.v2/0"
+      },
+      "onlineMeetingProvider": "teamsForBusiness",
+      "isCancelled": false,
+      "type": "singleInstance",
+      "seriesMasterId": null,
+      "organizer": {
+        "emailAddress": {
+          "name": "Olive Organizer",
+          "address": "olive@example.com"
+        }
+      },
+      "attendees": [
+        {
+          "type": "required",
+          "status": {
+            "response": "accepted",
+            "time": "2026-10-30T08:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Ada Example",
+            "address": "ada@example.com"
+          }
+        },
+        {
+          "type": "optional",
+          "status": {
+            "response": "none",
+            "time": "2026-10-30T08:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Ben Example",
+            "address": "ben@example.com"
+          }
+        },
+        {
+          "type": "resource",
+          "status": {
+            "response": "accepted",
+            "time": "2026-10-30T08:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Room 4",
+            "address": "room4@example.com"
+          }
+        }
+      ],
+      "startUtc": "2026-11-02T09:00:00Z",
+      "endUtc": "2026-11-02T09:45:00Z"
+    },
+    {
+      "@odata.etag": "W/\"synthetic-etag-0002\"",
+      "id": "AAMkAGSyntheticEvent0002=",
+      "iCalUId": "040000008200E00074C5B7101A82E0080000000000000000000000000000000000000002",
+      "subject": "Weekly sync",
+      "start": {
+        "dateTime": "2026-11-03T08:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-11-03T08:30:00.0000000",
+        "timeZone": "UTC"
+      },
+      "isOnlineMeeting": true,
+      "onlineMeeting": {
+        "joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_synthetic0002%40thread.v2/0"
+      },
+      "onlineMeetingProvider": "teamsForBusiness",
+      "isCancelled": false,
+      "type": "occurrence",
+      "seriesMasterId": "AAMkAGSyntheticSeries0001=",
+      "organizer": {
+        "emailAddress": {
+          "name": "Olive Organizer",
+          "address": "olive@example.com"
+        }
+      },
+      "attendees": [
+        {
+          "type": "required",
+          "status": {
+            "response": "accepted",
+            "time": "2026-10-30T08:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Ada Example",
+            "address": "ada@example.com"
+          }
+        }
+      ],
+      "startUtc": "2026-11-03T08:00:00Z",
+      "endUtc": "2026-11-03T08:30:00Z"
+    },
+    {
+      "@odata.etag": "W/\"synthetic-etag-0003\"",
+      "id": "AAMkAGSyntheticEvent0003=",
+      "iCalUId": "040000008200E00074C5B7101A82E0080000000000000000000000000000000000000003",
+      "subject": "Weekly sync (moved)",
+      "start": {
+        "dateTime": "2026-11-10T10:00:00.0000000",
+        "timeZone": "UTC"
+      },
+      "end": {
+        "dateTime": "2026-11-10T10:30:00.0000000",
+        "timeZone": "UTC"
+      },
+      "isOnlineMeeting": true,
+      "onlineMeeting": {
+        "joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_synthetic0003%40thread.v2/0"
+      },
+      "onlineMeetingProvider": "teamsForBusiness",
+      "isCancelled": false,
+      "type": "exception",
+      "seriesMasterId": "AAMkAGSyntheticSeries0001=",
+      "organizer": {
+        "emailAddress": {
+          "name": "Olive Organizer",
+          "address": "olive@example.com"
+        }
+      },
+      "attendees": [
+        {
+          "type": "required",
+          "status": {
+            "response": "accepted",
+            "time": "2026-10-30T08:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Ada Example",
+            "address": "ada@example.com"
+          }
+        },
+        {
+          "type": "required",
+          "status": {
+            "response": "tentativelyAccepted",
+            "time": "2026-10-30T08:00:00Z"
+          },
+          "emailAddress": {
+            "name": "Cy Example",
+            "address": "cy@example.com"
+          }
+        }
+      ],
+      "startUtc": "2026-11-10T10:00:00Z",
+      "endUtc": "2026-11-10T10:30:00Z"
+    }
+  ],
+  "nextLink": "https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=2026-11-01T00%3a00%3a00Z&endDateTime=2026-11-15T00%3a00%3a00Z&%24top=50&%24skiptoken=synthetic-page-2"
+}

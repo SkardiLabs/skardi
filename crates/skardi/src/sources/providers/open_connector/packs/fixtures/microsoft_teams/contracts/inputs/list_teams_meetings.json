@@ -1,0 +1,33 @@
+{
+  "type": "object",
+  "properties": {
+    "startDateTime": {
+      "type": "string",
+      "description": "Window start, RFC 3339, such as 2026-11-01T00:00:00Z.",
+      "format": "date-time"
+    },
+    "endDateTime": {
+      "type": "string",
+      "description": "Window end, RFC 3339, such as 2026-11-08T00:00:00Z.",
+      "format": "date-time"
+    },
+    "top": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "Calendar events Microsoft Graph reads per page, before non-Teams events are left out.",
+      "default": 50
+    },
+    "nextLink": {
+      "type": "string",
+      "description": "Opaque Microsoft Graph pagination URL returned by a previous call.",
+      "format": "uri"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "startDateTime",
+    "endDateTime"
+  ],
+  "description": "Microsoft Teams action input."
+}
