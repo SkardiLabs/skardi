@@ -66,7 +66,12 @@ gateway **runtime token**.
 > the meeting-minutes contract's `meetings`, `meeting_notes` and
 > `meeting_action_items`, through the same `derive:` block; pins captured
 > from a local gateway built from Open Connector main, live pass against
-> a real Zoom account pending per the pack doc).
+> a real Zoom account pending per the pack doc),
+> and [Google Meet](open-connector-google-meet.md) (the conferences a user
+> organized and the Gemini notes Docs Google wrote for them, as the
+> meeting-minutes contract's `meetings` and `meeting_notes`, through the
+> same `derive:` block; pins captured from a local gateway built from Open
+> Connector main, no real Google account read yet per the pack doc).
 > Further provider packs (Google Calendar, Jira, …) ship one pack per
 > release per the
 > [design spec](superpowers/specs/2026-07-11-open-connector-integration-design.md);
