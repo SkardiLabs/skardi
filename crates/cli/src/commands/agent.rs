@@ -110,10 +110,10 @@ pub enum IntegrationsCmd {
         handoff: String,
     },
 
-    /// A source's phase, health, runs and items; with no source, a summary
-    /// of every source.
+    /// An app source's phase, health, runs and items; with no source, a
+    /// summary of every source, apps and databases.
     Status {
-        /// the source's name (omit for every source)
+        /// the app source's name, not a database's (omit for every source)
         source: Option<String>,
 
         /// with no source: every SaaS and database source in full

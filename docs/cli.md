@@ -830,7 +830,7 @@ Everything else is the console wizard's own calls, over the gateway's
 | `skardi integrations candidates <alias> --connection-version <id> [--content-type <t>] [--parent <id>] [--cursor <c>]` | one page of the picker |
 | `skardi integrations install <alias> --connection-version <id> --scope <json> [--request-id <id>] [--timeout 10m]` | adds to what the connection syncs, then waits for the install |
 | `skardi integrations cancel <handoff>` | when the person declines: drops what that handoff staged, never anything else |
-| `skardi integrations status [<source>] [--detail]` | a source's phase, health, runs and items; with none, every source, apps and databases alike, each with its `name` and `kind` (`app` or `database`); `--detail` prints the whole rows |
+| `skardi integrations status [<source>] [--detail]` | an app source's phase, health, runs and items; with none, every source, apps and databases alike, each with its `name` and `kind` (`app` or `database`); `--detail` prints the whole rows. `<source>` is the `name` of a `kind: app` entry: a database cannot be named |
 | `skardi integrations sync <source>` | asks for one run now |
 | `skardi documents add <file>` | uploads a local file into a **personal** workspace and starts its run |
 
@@ -847,8 +847,9 @@ argument: name the one `handoff wait` printed.
 
 A success may also carry `"warning": {"code": "…", "message": "…"}` when
 something went wrong beside it (today, `install`, see below, and
-`integrations status` when a source's items could not be read); the key is
-absent otherwise, and the same warning is a `warning:` line on stderr.
+`integrations status` when a source's items, or the databases beside the
+apps, could not be read); the key is absent otherwise, and the same warning is
+a `warning:` line on stderr.
 
 `result` is the control plane's own response (for `install`, the final
 operation) and `error` its own refusal, copied through. The sequence —
@@ -856,6 +857,13 @@ operation) and `error` its own refusal, copied through. The sequence —
 `install` → `status` → `sync` — lives in those hints, so an agent that
 follows `next` follows it. A hint carries `--json` and `--context` when the
 run that printed it did.
+
+**`runs` in `integrations status <source>` has two shapes.** It is the
+source's `health.cycles` when there are any: the newest 20 at most, each with
+`id`, `state`, `trigger`, `started_at` and `finished_at`, and no reason for a
+failed one. Otherwise it is the older run list, whose entries also carry
+`error`, `error_code` and `entry_count`, among others. Read those three as
+optional.
 
 **`--scope`** is a JSON object of content type to rules, in the install
 API's `content-types-v1` shape, **positive rules only**: an install from an

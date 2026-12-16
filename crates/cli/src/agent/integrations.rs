@@ -532,10 +532,16 @@ pub async fn status(
     };
     let at = format!("/saas-sources/{}", encode_component(source));
     let view = control.get(&at, &[]).await.map_err(|err| {
-        // An alias or a provider's name is the usual wrong guess; the list
-        // says what the sources are called.
+        // An alias, a provider's name or a database is the usual wrong guess.
+        // The list says what the sources are called, and the message which of
+        // them this takes: a database is in the list too, so `next` alone
+        // would lead back to the same name.
         if err.code() == "source_not_found" {
-            err.with_next(STATUS)
+            let message = format!(
+                "{} — only an entry of `{STATUS}` with `kind: app` can be named here",
+                err.message()
+            );
+            err.with_field("message", json!(message)).with_next(STATUS)
         } else {
             err
         }
@@ -576,13 +582,13 @@ pub async fn status(
     })
 }
 
-/// A source's runs, newest first. `/runs` is the older run list: a source
-/// whose runs are recorded as cycles has none there, and its health carries
-/// them, so an empty list alone does not mean the source never ran.
+/// A source's runs, newest first: the cycles its health carries, or `/runs`,
+/// the older run list, when there are none. A source that ran before its runs
+/// were recorded as cycles has rows in both, and those in `/runs` are the old
+/// ones, so they must not win.
 fn runs_of(runs: Value, health: &Value) -> Value {
-    let empty = |value: &Value| value.as_array().is_some_and(Vec::is_empty);
     match health.get("cycles") {
-        Some(cycles) if empty(&runs) && cycles.is_array() => cycles.clone(),
+        Some(cycles) if cycles.as_array().is_some_and(|c| !c.is_empty()) => cycles.clone(),
         _ => runs,
     }
 }
@@ -590,6 +596,11 @@ fn runs_of(runs: Value, health: &Value) -> Value {
 /// Every source of the workspace in one list. The server keeps apps and
 /// databases on two routes; reading only the databases told an agent that a
 /// workspace with GitHub connected had nothing.
+///
+/// Databases that cannot be read (an outage, or `--detail` for someone who is
+/// not an admin) cost the databases, not the apps already read: a warning
+/// says they are missing. With no app to report, the failure stands, since an
+/// empty list would read as "nothing is connected".
 async fn every_source(control: &Control, detail: bool) -> Result<Outcome, AgentError> {
     let apps = control.get("/saas-sources", &[]).await?;
     let (path, what) = if detail {
@@ -597,9 +608,17 @@ async fn every_source(control: &Control, detail: bool) -> Result<Outcome, AgentE
     } else {
         ("/sources/summary", "a summary of every source")
     };
-    let databases = control.get(path, &[]).await?;
     let apps = rows(&apps, "/saas-sources")?;
-    let databases = rows(databases.get("sources").unwrap_or(&Value::Null), path)?;
+    let (databases, unavailable) = match control.get(path, &[]).await {
+        Ok(answer) => {
+            let listed = answer.get("sources").unwrap_or(&Value::Null);
+            (rows(listed, path)?.to_vec(), None)
+        }
+        Err(err) if !apps.is_empty() && matches!(err.exit, EXIT_REFUSED | EXIT_UNAVAILABLE) => {
+            (Vec::new(), Some(err))
+        }
+        Err(err) => return Err(err),
+    };
     let sources: Vec<Value> = apps
         .iter()
         .map(|row| app_row(row, detail))
@@ -609,11 +628,18 @@ async fn every_source(control: &Control, detail: bool) -> Result<Outcome, AgentE
                 .map(|row| labelled(row, "database", "name")),
         )
         .collect();
-    Ok(Outcome::new(
+    let outcome = Outcome::new(
         json!({ "sources": sources }),
         format!("{what} in this workspace:"),
     )
-    .showing_result())
+    .showing_result();
+    Ok(match unavailable {
+        Some(err) => outcome.with_warning(
+            "databases_unavailable",
+            format!("the databases could not be read, so only apps are listed: {err}"),
+        ),
+        None => outcome,
+    })
 }
 
 /// `value` as a list. Anything else is an error rather than an empty list,
@@ -628,8 +654,8 @@ fn rows<'a>(value: &'a Value, path: &str) -> Result<&'a [Value], AgentError> {
     })
 }
 
-/// `row` with the two keys every source in the list has: `name`, as
-/// `integrations status <source>` takes it, and `kind`.
+/// `row` with the two keys every source in the list has: `name` and `kind`.
+/// `integrations status <source>` takes the `name` of an `app` only.
 fn labelled(row: &Value, kind: &str, name_key: &str) -> Value {
     let mut out = row.clone();
     if let Some(object) = out.as_object_mut() {
@@ -1669,8 +1695,57 @@ mod tests {
         assert_eq!(outcome.warning, None);
     }
 
-    /// An alias or a provider's name is not a source's: the refusal says
-    /// where the names are.
+    /// A source that ran before and after its runs became cycles has both
+    /// lists. The cycles are the newer runs, so a failure there is not hidden
+    /// behind an old success.
+    #[tokio::test]
+    async fn status_prefers_the_cycles_when_both_run_lists_are_filled() {
+        let server = MockServer::start().await;
+        let cycles = json!([
+            {"id": "c1", "state": "failed", "started_at": "2026-12-15T08:00:00Z"}
+        ]);
+        let old = json!([
+            {"id": "r1", "state": "succeeded", "started_at": "2026-10-02T08:00:00Z"}
+        ]);
+        for (route, body) in [
+            ("", json!({"source_name": "acme-github"})),
+            ("/health", json!({"cycles": cycles})),
+            ("/runs", old),
+            ("/items", json!([])),
+        ] {
+            let route = format!("/saas-sources/acme-github{route}");
+            answer(&server, "GET", &route, 200, body).await;
+        }
+        let outcome = status(&control(&server), Some("acme-github"), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.result["runs"], cycles);
+        assert_eq!(outcome.next, None);
+    }
+
+    /// No cycle yet is not "never ran": the older list still answers.
+    #[tokio::test]
+    async fn status_keeps_the_older_runs_when_there_is_no_cycle() {
+        let server = MockServer::start().await;
+        let old = json!([{"id": "r1", "state": "succeeded"}]);
+        for (route, body) in [
+            ("", json!({"source_name": "acme-github"})),
+            ("/health", json!({"cycles": []})),
+            ("/runs", old.clone()),
+            ("/items", json!([])),
+        ] {
+            let route = format!("/saas-sources/acme-github{route}");
+            answer(&server, "GET", &route, 200, body).await;
+        }
+        let outcome = status(&control(&server), Some("acme-github"), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.result["runs"], old);
+        assert_eq!(outcome.next, None);
+    }
+
+    /// An alias, a provider's name or a database is not an app source's name:
+    /// the refusal says where the names are, and which of them it takes.
     #[tokio::test]
     async fn status_of_an_unknown_source_names_the_list() {
         let server = MockServer::start().await;
@@ -1688,6 +1763,8 @@ mod tests {
         assert_eq!(err.exit, EXIT_REFUSED);
         assert_eq!(err.code(), "source_not_found");
         assert_eq!(err.next.as_deref(), Some("skardi integrations status"));
+        assert!(err.message().starts_with("source not found"), "{err}");
+        assert!(err.message().contains("`kind: app`"), "{err}");
     }
 
     /// A source that has run names no next step.
@@ -1859,6 +1936,50 @@ mod tests {
                 "content_types": [{"key": "issues", "last_cycle_state": "succeeded"}],
             }]})
         );
+    }
+
+    /// The databases failing costs the databases, not the apps already read.
+    #[rstest]
+    #[case::outage(false, "/sources/summary", 503, "control_plane_unavailable")]
+    #[case::detail_for_a_non_admin(true, "/sources", 403, "forbidden")]
+    #[tokio::test]
+    async fn status_lists_the_apps_when_the_databases_fail(
+        #[case] detail: bool,
+        #[case] route: &str,
+        #[case] http: u16,
+        #[case] code: &str,
+    ) {
+        let server = MockServer::start().await;
+        answer(&server, "GET", "/saas-sources", 200, json!([github_row()])).await;
+        let error = json!({"error": {"code": code, "message": "no databases for you"}});
+        answer(&server, "GET", route, http, error).await;
+        let outcome = status(&control(&server), None, detail).await.unwrap();
+        let sources = outcome.result["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["name"], "github-acme");
+        let warning = outcome.warning.unwrap();
+        assert_eq!(warning.code, "databases_unavailable");
+        assert!(warning.message.contains(code), "{}", warning.message);
+    }
+
+    /// With no app to report, or a token that stopped working, the databases
+    /// failing still fails the command.
+    #[rstest]
+    #[case::no_apps(json!([]), 503, "control_plane_unavailable", EXIT_UNAVAILABLE)]
+    #[case::dead_token(json!([github_row()]), 401, "token_unknown_or_revoked", EXIT_NO_CONTROL)]
+    #[tokio::test]
+    async fn status_fails_with_the_databases_when_a_warning_would_not_do(
+        #[case] apps: Value,
+        #[case] http: u16,
+        #[case] code: &str,
+        #[case] exit: u8,
+    ) {
+        let server = MockServer::start().await;
+        answer(&server, "GET", "/saas-sources", 200, apps).await;
+        let error = json!({"error": {"code": code, "message": "no"}});
+        answer(&server, "GET", "/sources/summary", http, error).await;
+        let err = status(&control(&server), None, false).await.unwrap_err();
+        assert_eq!(err.exit, exit);
     }
 
     /// An answer with no list in it is an error, never an empty list: that
