@@ -830,7 +830,7 @@ Everything else is the console wizard's own calls, over the gateway's
 | `skardi integrations candidates <alias> --connection-version <id> [--content-type <t>] [--parent <id>] [--cursor <c>]` | one page of the picker |
 | `skardi integrations install <alias> --connection-version <id> --scope <json> [--request-id <id>] [--timeout 10m]` | adds to what the connection syncs, then waits for the install |
 | `skardi integrations cancel <handoff>` | when the person declines: drops what that handoff staged, never anything else |
-| `skardi integrations status [<source>] [--detail]` | a source's phase, health, runs and items; with none, every source |
+| `skardi integrations status [<source>] [--detail]` | a source's phase, health, runs and items; with none, every source, apps and databases alike, each with its `name` and `kind` (`app` or `database`); `--detail` prints the whole rows |
 | `skardi integrations sync <source>` | asks for one run now |
 | `skardi documents add <file>` | uploads a local file into a **personal** workspace and starts its run |
 
@@ -846,8 +846,9 @@ argument: name the one `handoff wait` printed.
 ```
 
 A success may also carry `"warning": {"code": "…", "message": "…"}` when
-something went wrong beside it (today, only `install`; see below); the key
-is absent otherwise, and the same warning is a `warning:` line on stderr.
+something went wrong beside it (today, `install`, see below, and
+`integrations status` when a source's items could not be read); the key is
+absent otherwise, and the same warning is a `warning:` line on stderr.
 
 `result` is the control plane's own response (for `install`, the final
 operation) and `error` its own refusal, copied through. The sequence —
