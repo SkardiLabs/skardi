@@ -847,8 +847,8 @@ argument: name the one `handoff wait` printed.
 
 A success may also carry `"warning": {"code": "…", "message": "…"}` when
 something went wrong beside it (today, `install`, see below, and
-`integrations status` when a source's items, or the databases beside the
-apps, could not be read); the key is absent otherwise, and the same warning is
+`integrations status` when a source's items, or one of the two halves of the
+list, apps or databases, could not be read); the key is absent otherwise, and the same warning is
 a `warning:` line on stderr.
 
 `result` is the control plane's own response (for `install`, the final

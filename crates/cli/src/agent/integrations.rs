@@ -621,27 +621,30 @@ fn last_start(list: &Value) -> Option<DateTime<FixedOffset>> {
 /// databases on two routes; reading only the databases told an agent that a
 /// workspace with GitHub connected had nothing.
 ///
-/// Databases that cannot be read (an outage, or `--detail` for someone who is
-/// not an admin) cost the databases, not the apps already read: a warning
-/// says they are missing. With no app to report, the failure stands, since an
-/// empty list would read as "nothing is connected".
+/// One route failing (an outage, or `--detail`'s databases for someone who is
+/// not an admin) costs its half of the list, not the other: a warning says
+/// what is missing. With nothing in the other half either, the failure
+/// stands, since an empty list would read as "nothing is connected".
 async fn every_source(control: &Control, detail: bool) -> Result<Outcome, AgentError> {
-    let apps = control.get("/saas-sources", &[]).await?;
     let (path, what) = if detail {
         ("/sources", "every source")
     } else {
         ("/sources/summary", "a summary of every source")
     };
-    let apps = rows(&apps, "/saas-sources")?;
-    let (databases, unavailable) = match control.get(path, &[]).await {
-        Ok(answer) => {
-            let listed = answer.get("sources").unwrap_or(&Value::Null);
-            (rows(listed, path)?.to_vec(), None)
-        }
-        Err(err) if !apps.is_empty() && matches!(err.exit, EXIT_REFUSED | EXIT_UNAVAILABLE) => {
-            (Vec::new(), Some(err))
-        }
-        Err(err) => return Err(err),
+    let (apps, no_apps) = half_of_the_list(control, "/saas-sources", "").await?;
+    let (databases, no_databases) = half_of_the_list(control, path, "/sources").await?;
+    let missing = match (no_apps, no_databases) {
+        (Some(err), _) if databases.is_empty() => return Err(err),
+        (_, Some(err)) if apps.is_empty() => return Err(err),
+        (Some(err), _) => Some((
+            "apps_unavailable",
+            format!("the apps could not be read, so only databases are listed: {err}"),
+        )),
+        (None, Some(err)) => Some((
+            "databases_unavailable",
+            format!("the databases could not be read, so only apps are listed: {err}"),
+        )),
+        (None, None) => None,
     };
     let sources: Vec<Value> = apps
         .iter()
@@ -657,13 +660,30 @@ async fn every_source(control: &Control, detail: bool) -> Result<Outcome, AgentE
         format!("{what} in this workspace:"),
     )
     .showing_result();
-    Ok(match unavailable {
-        Some(err) => outcome.with_warning(
-            "databases_unavailable",
-            format!("the databases could not be read, so only apps are listed: {err}"),
-        ),
+    Ok(match missing {
+        Some((code, message)) => outcome.with_warning(code, message),
         None => outcome,
     })
+}
+
+/// The rows `path` answers at `pointer`, or none and the failure that kept
+/// them back. A token that stopped working is an error: it would fail the
+/// other route too, and has its own next step.
+async fn half_of_the_list(
+    control: &Control,
+    path: &str,
+    pointer: &str,
+) -> Result<(Vec<Value>, Option<AgentError>), AgentError> {
+    match control.get(path, &[]).await {
+        Ok(answer) => {
+            let listed = answer.pointer(pointer).unwrap_or(&Value::Null);
+            Ok((rows(listed, path)?.to_vec(), None))
+        }
+        Err(err) if matches!(err.exit, EXIT_REFUSED | EXIT_UNAVAILABLE) => {
+            Ok((Vec::new(), Some(err)))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// `value` as a list. Anything else is an error rather than an empty list,
@@ -2010,6 +2030,67 @@ mod tests {
         let warning = outcome.warning.unwrap();
         assert_eq!(warning.code, "databases_unavailable");
         assert!(warning.message.contains(code), "{}", warning.message);
+    }
+
+    /// The apps failing costs the apps: a workspace with only databases still
+    /// gets its list.
+    #[rstest]
+    #[case::summary(false, "/sources/summary")]
+    #[case::detail(true, "/sources")]
+    #[tokio::test]
+    async fn status_lists_the_databases_when_the_apps_fail(
+        #[case] detail: bool,
+        #[case] route: &str,
+    ) {
+        let server = MockServer::start().await;
+        let error = json!({"error": {"code": "control_plane_unavailable", "message": "down"}});
+        answer(&server, "GET", "/saas-sources", 503, error).await;
+        let database = json!({"name": "orders", "engine": "postgres"});
+        answer(&server, "GET", route, 200, json!({"sources": [database]})).await;
+        let outcome = status(&control(&server), None, detail).await.unwrap();
+        assert_eq!(
+            outcome.result,
+            json!({"sources": [{"name": "orders", "engine": "postgres", "kind": "database"}]})
+        );
+        let warning = outcome.warning.unwrap();
+        assert_eq!(warning.code, "apps_unavailable");
+        assert!(warning.message.contains("down"), "{}", warning.message);
+    }
+
+    /// The apps failing still fails the command when there is no database to
+    /// report, when the databases fail too, and when it is the token.
+    #[rstest]
+    #[case::no_databases(503, 200, json!({"sources": []}), "apps_failed", EXIT_UNAVAILABLE)]
+    #[case::both_down(
+        503, 503, json!({"error": {"code": "databases_failed", "message": "no"}}),
+        "apps_failed", EXIT_UNAVAILABLE
+    )]
+    #[case::dead_token(
+        401, 200, json!({"sources": [{"name": "orders"}]}),
+        "token_unknown_or_revoked", EXIT_NO_CONTROL
+    )]
+    #[tokio::test]
+    async fn status_fails_with_the_apps_when_a_warning_would_not_do(
+        #[case] apps_http: u16,
+        #[case] databases_http: u16,
+        #[case] databases: Value,
+        #[case] code: &str,
+        #[case] exit: u8,
+    ) {
+        let server = MockServer::start().await;
+        let error = json!({"error": {"code": code, "message": "no"}});
+        answer(&server, "GET", "/saas-sources", apps_http, error).await;
+        answer(
+            &server,
+            "GET",
+            "/sources/summary",
+            databases_http,
+            databases,
+        )
+        .await;
+        let err = status(&control(&server), None, false).await.unwrap_err();
+        assert_eq!(err.code(), code);
+        assert_eq!(err.exit, exit);
     }
 
     /// With no app to report, or a token that stopped working, the databases
