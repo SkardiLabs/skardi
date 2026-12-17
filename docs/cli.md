@@ -858,12 +858,12 @@ operation) and `error` its own refusal, copied through. The sequence —
 follows `next` follows it. A hint carries `--json` and `--context` when the
 run that printed it did.
 
-**`runs` in `integrations status <source>` has two shapes.** It is the
-source's `health.cycles` when there are any: the newest 20 at most, each with
-`id`, `state`, `trigger`, `started_at` and `finished_at`, and no reason for a
-failed one. Otherwise it is the older run list, whose entries also carry
-`error`, `error_code` and `entry_count`, among others. Read those three as
-optional.
+**`runs` in `integrations status <source>` has two shapes.** It is the older
+run list, whose entries carry `error`, `error_code` and `entry_count`, among
+others, unless `health.cycles` has a run that started after all of those. Then
+it is `health.cycles`: the newest 20 at most, each with `id`, `state`,
+`trigger`, `started_at` and `finished_at`, and no reason for a failed one. Read
+`error`, `error_code` and `entry_count` as optional.
 
 **`--scope`** is a JSON object of content type to rules, in the install
 API's `content-types-v1` shape, **positive rules only**: an install from an

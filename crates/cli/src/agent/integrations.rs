@@ -18,6 +18,7 @@ use super::control::{Control, SCOPE_FORMAT, SCOPE_FORMAT_HEADER};
 use super::handoff::{Polling, check_handoff_id, within};
 use super::{AgentError, EXIT_REFUSED, EXIT_UNAVAILABLE, EXIT_USAGE, Outcome, scope, shell_quote};
 use crate::client::encode_component;
+use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
@@ -582,15 +583,38 @@ pub async fn status(
     })
 }
 
-/// A source's runs, newest first: the cycles its health carries, or `/runs`,
-/// the older run list, when there are none. A source that ran before its runs
-/// were recorded as cycles has rows in both, and those in `/runs` are the old
-/// ones, so they must not win.
+/// A source's runs, newest first: `/runs`, the older run list, unless the
+/// cycles its health carries reach further.
+///
+/// Neither list can simply win. A source whose runs are recorded as cycles
+/// only may still have rows in `/runs`, all of them old, and an old success
+/// must not hide a new failure. But one run can also be in both, under two
+/// ids, and then `/runs` says why it failed and carries the history before
+/// it. That run's cycle starts first, so a cycle that starts after every row
+/// of `/runs` is a run `/runs` does not have.
 fn runs_of(runs: Value, health: &Value) -> Value {
-    match health.get("cycles") {
-        Some(cycles) if cycles.as_array().is_some_and(|c| !c.is_empty()) => cycles.clone(),
-        _ => runs,
+    let Some(cycles) = health
+        .get("cycles")
+        .filter(|cycles| cycles.as_array().is_some_and(|c| !c.is_empty()))
+    else {
+        return runs;
+    };
+    let no_runs = runs.as_array().is_some_and(Vec::is_empty);
+    if no_runs || last_start(cycles) > last_start(&runs) {
+        cycles.clone()
+    } else {
+        runs
     }
+}
+
+/// When the latest entry of a run list started; `None`, which sorts before
+/// every time, when no entry says.
+fn last_start(list: &Value) -> Option<DateTime<FixedOffset>> {
+    list.as_array()?
+        .iter()
+        .filter_map(|run| run.get("started_at")?.as_str())
+        .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
+        .max()
 }
 
 /// Every source of the workspace in one list. The server keeps apps and
@@ -1695,22 +1719,47 @@ mod tests {
         assert_eq!(outcome.warning, None);
     }
 
-    /// A source that ran before and after its runs became cycles has both
-    /// lists. The cycles are the newer runs, so a failure there is not hidden
-    /// behind an old success.
+    /// With both run lists filled, the one that reaches further is shown.
+    #[rstest]
+    // The source moved to cycles: an old success must not hide a new failure.
+    #[case::a_cycle_after_every_run(
+        json!([{"id": "c1", "state": "failed", "started_at": "2026-12-15T08:00:00Z"}]),
+        json!([{"id": "r1", "state": "succeeded", "started_at": "2026-10-02T08:00:00Z"}]),
+        true
+    )]
+    // One run in both lists, as dev has it: `/runs` has the reason and the
+    // history.
+    #[case::the_same_run_in_both(
+        json!([{"id": "c1", "state": "failed", "started_at": "2026-10-21T06:17:56Z"}]),
+        json!([
+            {"id": "r2", "state": "failed", "started_at": "2026-10-21T06:17:58Z",
+             "error_code": "engine_start_failed"},
+            {"id": "r1", "state": "succeeded", "started_at": "2026-10-21T05:17:58Z"}
+        ]),
+        false
+    )]
+    // Compared as times, not as text.
+    #[case::another_offset(
+        json!([{"id": "c1", "started_at": "2026-10-21T07:00:00+02:00"}]),
+        json!([{"id": "r1", "started_at": "2026-10-21T06:00:00Z"}]),
+        false
+    )]
+    #[case::a_cycle_without_a_time(
+        json!([{"id": "c1"}]),
+        json!([{"id": "r1", "started_at": "2026-10-21T06:00:00Z"}]),
+        false
+    )]
     #[tokio::test]
-    async fn status_prefers_the_cycles_when_both_run_lists_are_filled() {
+    async fn status_shows_the_run_list_that_reaches_further(
+        #[case] cycles: Value,
+        #[case] older: Value,
+        #[case] shows_cycles: bool,
+    ) {
         let server = MockServer::start().await;
-        let cycles = json!([
-            {"id": "c1", "state": "failed", "started_at": "2026-12-15T08:00:00Z"}
-        ]);
-        let old = json!([
-            {"id": "r1", "state": "succeeded", "started_at": "2026-10-02T08:00:00Z"}
-        ]);
         for (route, body) in [
             ("", json!({"source_name": "acme-github"})),
             ("/health", json!({"cycles": cycles})),
-            ("/runs", old),
+            ("/runs", older.clone()),
             ("/items", json!([])),
         ] {
             let route = format!("/saas-sources/acme-github{route}");
@@ -1719,7 +1768,8 @@ mod tests {
         let outcome = status(&control(&server), Some("acme-github"), false)
             .await
             .unwrap();
-        assert_eq!(outcome.result["runs"], cycles);
+        let expected = if shows_cycles { cycles } else { older };
+        assert_eq!(outcome.result["runs"], expected);
         assert_eq!(outcome.next, None);
     }
 
