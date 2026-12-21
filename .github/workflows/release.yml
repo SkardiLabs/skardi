@@ -43,11 +43,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux builds are pinned rather than ubuntu-latest: the binary links
+        # against the runner's glibc, so a newer image raises the oldest distro
+        # the release runs on. ubuntu-26.04 also breaks the aarch64 cross
+        # setup: its preinstalled toolchain is newer than the arm64 packages
+        # on ports.ubuntu.com, so apt has to downgrade and refuses.
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
