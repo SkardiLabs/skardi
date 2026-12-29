@@ -1,0 +1,81 @@
+# Microsoft Teams source pack: the member's held Teams meetings, from
+# their Outlook calendar, in the meeting-minutes contract shape that every
+# meeting pack writes. This first cut declares the `meetings` table only;
+# Teams' notes and action items (Graph's meeting AI insights) are a later
+# phase and have no table here.
+#
+# Wire contract captured from a local Open Connector gateway built from
+# SkardiLabs/open-connector f79bdff1e (open-connector#36, reviewed, not
+# merged yet; 2026-12-09): `microsoft_teams.list_teams_meetings` reads one
+# Graph `calendarView` page, keeps the held Teams meetings
+# (`onlineMeetingProvider` `teamsForBusiness`, a `joinUrl`, not
+# cancelled), adds `startUtc`/`endUtc`, and answers `{events, nextLink}`,
+# `nextLink` always present and null on the last page. Events otherwise
+# pass through as Graph sends them (camelCase). Inputs are camelCase
+# strict (`additionalProperties: false`); every input set below reached the
+# credential wall on that gateway.
+#
+# ⚠️ UNPROBED AGAINST A REAL MICROSOFT TENANT. The Teams-only filter (U2),
+# both `Prefer` values in one header (U9) and the page size (U14) are the
+# gateway's assumptions this table rests on; the module doc of
+# packs/microsoft_teams.rs lists them with every wire decision and its why.
+#
+# Column names are the shared contract's (skardi-cloud
+# `skardi-source-contract/src/meetings.rs`), in its order, as zoom.yaml and
+# feishu_meetings.yaml have them.
+kind: pack
+pack: microsoft_teams
+version: 1
+
+tables:
+  # One row per held Teams meeting in the window: a single meeting, or one
+  # occurrence (or exception) of a series — calendarView expands recurring
+  # meetings, so each occurrence is its own event with its own id.
+  meetings:
+    action: microsoft_teams.list_teams_meetings
+    row_path: "$.events"
+    fingerprint: 3ff989f97fca8c9c12aa08df52d084511673483af76930931ec2801b38dca0d4
+    pagination:
+      strategy: cursor
+      cursor_input: nextLink
+      next_cursor_path: "$.nextLink"
+      page_size_input: top
+      # The action's default (UNPROBED U14). `top` counts calendar events
+      # Graph reads per page BEFORE the gateway drops non-Teams ones, so a
+      # page can hold fewer rows, or none, and still have a `nextLink`;
+      # only a null `nextLink` ends the walk.
+      page_size: 50
+    # The window, RFC 3339 (`2026-11-01T00:00:00Z`), Graph's calendarView
+    # `startDateTime`/`endDateTime`: events that overlap it. Both required
+    # by the action. Graph's `nextLink` carries the window itself; the
+    # gateway sends only the link on a later page.
+    resources:
+      required: [startDateTime, endDateTime]
+    derive:
+      constants:
+        provider: microsoft_teams
+        # A calendar event names its organizer and attendees by email
+        # address and display name only: no user id for either.
+        organizer_id: null
+        attendee_ids: null
+    columns:
+      - { name: provider, path: provider, type: utf8, nullable: false }
+      # Graph's event id, immutable under `IdType="ImmutableId"` (U9).
+      - { name: meeting_id, path: id, type: utf8, nullable: false }
+      # The series master's event id on an occurrence or exception; null
+      # on a single meeting.
+      - { name: series_id, path: seriesMasterId, type: utf8, nullable: true }
+      - { name: title, path: subject, type: utf8, nullable: true }
+      # The gateway's UTC rendering of `start`/`end`, RFC 3339 with `Z`, to
+      # the second (`2026-11-02T09:00:00Z`).
+      - { name: started_at, path: startUtc, type: timestamp_ms_utc, nullable: true }
+      - { name: ended_at, path: endUtc, type: timestamp_ms_utc, nullable: true }
+      - { name: organizer_email, path: organizer.emailAddress.address, type: utf8, nullable: true }
+      - { name: organizer_id, path: organizer_id, type: utf8, nullable: true }
+      # INVITEES, not who joined: the event's attendee list (required,
+      # optional and resource attendees alike), as the organizer set it.
+      - { name: attendee_emails, path: attendees, type: utf8_list_from_object_key, key: emailAddress.address, nullable: true }
+      - { name: attendee_ids, path: attendee_ids, type: utf8_list, nullable: true }
+      - { name: url, path: onlineMeeting.joinUrl, type: utf8, nullable: true }
+      # The meeting IS a calendar event, so its event id is both.
+      - { name: calendar_event_id, path: id, type: utf8, nullable: true }

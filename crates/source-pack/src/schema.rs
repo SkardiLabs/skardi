@@ -77,6 +77,15 @@ pub enum FieldType {
     /// JSON array of objects, each contributing the string under the given
     /// key ↔ Arrow List\<Utf8\> — the design's `$.labels[*].name` /
     /// `$.assignees[*].login` flattening for GitHub-style shapes.
+    ///
+    /// A key with dots is a path of object keys inside each element:
+    /// `emailAddress.address` reads Graph's
+    /// `[{emailAddress: {address, name}}]`. A key without a dot is one
+    /// lookup. Either way a JSON null where the string would be is a null
+    /// item, and an element where the key does not resolve (a segment
+    /// missing, or a parent on the way that is not an object, JSON null
+    /// included) fails conversion: the list's items carry no declared
+    /// nullability that would let absence read as null.
     Utf8ListFromObjectKey(&'static str),
     /// Any JSON value serialized to a JSON string ↔ Arrow Utf8. For
     /// intentionally opaque fields (arbitrary maps, unstable unions). A
@@ -183,7 +192,8 @@ pub enum ColumnType {
     #[serde(rename = "utf8_list")]
     Utf8List,
     /// Pluck one key out of each object of an array (`$.labels[*].name`);
-    /// needs [`ColumnDoc::key`].
+    /// needs [`ColumnDoc::key`], which may be a dotted path inside each
+    /// object (`emailAddress.address`).
     #[serde(rename = "utf8_list_from_object_key")]
     Utf8ListFromObjectKey,
     /// Anything, stored as compact JSON text.
@@ -217,6 +227,8 @@ pub struct ColumnDoc {
     #[serde(rename = "type")]
     pub column_type: ColumnType,
     /// Object key to pluck; only valid with `utf8_list_from_object_key`.
+    /// Dots separate object keys inside each element
+    /// (`emailAddress.address`).
     #[serde(default)]
     pub key: Option<String>,
     /// Whether a missing key or JSON null becomes an Arrow NULL (`true`) or
